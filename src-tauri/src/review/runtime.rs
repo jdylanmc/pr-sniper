@@ -179,6 +179,8 @@ struct ReadTools {
     read: Mutex<BTreeSet<String>>,
     spans: Mutex<BTreeMap<(String, Part), Span>>,
     blobs: Mutex<BTreeMap<(String, String), Arc<Blob>>>,
+    /// Blobs past the provider's response cap: never fetched again this run.
+    oversized: Mutex<BTreeSet<(String, String)>>,
     /// Job logs by check id, fetched on first read; `None`: no log to read.
     logs: Mutex<BTreeMap<String, Option<Arc<CheckLog>>>>,
     gate: Gate,
@@ -517,6 +519,7 @@ impl ReadTools {
             thread_reads: Mutex::new(BTreeMap::new()),
             searched: Mutex::new(BTreeSet::new()),
             blobs: Mutex::new(BTreeMap::new()),
+            oversized: Mutex::new(BTreeSet::new()),
             logs: Mutex::new(BTreeMap::new()),
             gate,
             source_failure: Mutex::new(None),
@@ -665,7 +668,15 @@ impl ReadTools {
         result
     }
 
+    /// One file's content, or a tool error the agent can act on. A file too large
+    /// to read is that file's limit, never the run's failure (ADR 0028).
     fn fetch(&self, side: &str, path: &str) -> Result<Arc<Blob>, Failure> {
+        self.blob(side, path)?
+            .ok_or_else(|| Failure::permanent(tools::TOO_LARGE))
+    }
+
+    /// `None`: the file is past the provider's response cap.
+    fn blob(&self, side: &str, path: &str) -> Result<Option<Arc<Blob>>, Failure> {
         let tree = match side {
             "head" => &self.context.head,
             "base" => &self.context.base,
@@ -676,22 +687,31 @@ impl ReadTools {
             .ok_or_else(|| Failure::permanent("Path does not exist in the immutable revision."))?;
         let key = (entry.sha.clone(), entry.mode.clone());
         if let Some(blob) = self.blobs.lock().ok().and_then(|b| b.get(&key).cloned()) {
-            return Ok(blob);
+            return Ok(Some(blob));
+        }
+        if self.oversized.lock().is_ok_and(|o| o.contains(&key)) {
+            return Ok(None);
         }
         (self.gate)()?;
-        let mut value = self
-            .client
-            .file_content(&self.name, entry)
-            .map_err(|error| {
+        let mut value = match self.client.file_content(&self.name, entry) {
+            Ok(value) => value,
+            Err(crate::provider::ConnectionError::LimitExceeded) => {
+                if let Ok(mut oversized) = self.oversized.lock() {
+                    oversized.insert(key);
+                }
+                return Ok(None);
+            }
+            Err(error) => {
                 let error = Failure::from(error);
-                match self.source_failure.lock() {
+                return Err(match self.source_failure.lock() {
                     Ok(mut failure) => {
                         *failure = Some(error.clone());
                         error
                     }
                     Err(_) => Failure::permanent("Source failure tracking unavailable."),
-                }
-            })?;
+                });
+            }
+        };
         let text: Arc<str> = value["text"].as_str().unwrap_or_default().into();
         if let Some(object) = value.as_object_mut() {
             object.remove("text");
@@ -703,7 +723,7 @@ impl ReadTools {
                 blobs.insert(key, blob.clone());
             }
         }
-        Ok(blob)
+        Ok(Some(blob))
     }
 
     /// A check's job log, fetched once per run. A rate limit is backpressure for the run;
@@ -910,8 +930,12 @@ impl ReadTools {
                     .collect();
                 files.sort_unstable();
                 let mut matches = Vec::new();
+                let mut too_large = Vec::new();
                 for path in files {
-                    let blob = self.fetch("head", path)?;
+                    let Some(blob) = self.blob("head", path)? else {
+                        too_large.push(path);
+                        continue;
+                    };
                     for (index, line) in blob.text.lines().enumerate() {
                         if line.contains(query) {
                             let (snippet, truncated) = tools::snippet(line);
@@ -919,7 +943,9 @@ impl ReadTools {
                         }
                     }
                 }
-                let page = tools::page_items("matches", &matches, &args, rejected_by_limit)?;
+                let mut page = tools::page_items("matches", &matches, &args, rejected_by_limit)?;
+                // Files past the provider's size cap are not searched, and say so.
+                page["too_large"] = json!(too_large);
                 if let Some(returned) = page["matches"].as_array() {
                     self.searched
                         .lock()

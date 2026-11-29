@@ -87,6 +87,29 @@ pub struct Dequeue {
 /// rejecting the PR stops being fed.
 pub const MAX_ENQUEUES: usize = 3;
 
+/// Merge requests (direct or enqueue) per PR revision, including the first, when
+/// each earlier one is proven unmerged ([`NotMerged`]) or dequeued: a provider that
+/// keeps refusing parks the PR.
+pub const MAX_MERGE_ATTEMPTS: usize = MAX_ENQUEUES;
+
+/// Automatic reconciliation reads of one unresolved effect before it waits for
+/// an explicit reconcile; reads past it are not counted.
+pub const RECONCILE_READS: u8 = 3;
+
+/// Proof that a sent merge did not apply. GitHub merges only the pinned head, so
+/// a later request for the same head cannot merge twice: it may be sent again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "cause", rename_all = "snake_case", deny_unknown_fields)]
+pub enum NotMerged {
+    /// The provider refused the request whole.
+    Refused {
+        refusal: crate::provider::ProviderRefusal,
+    },
+    /// The response was lost; a later read shows the PR not merged at the pinned
+    /// head (still open, closed, or moved to another head).
+    Reconciled,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Effect {
@@ -108,6 +131,8 @@ pub struct Effect {
     pub receipt: Option<Receipt>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dequeue: Option<Dequeue>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub not_merged: Option<NotMerged>,
 }
 
 impl Effect {
@@ -121,7 +146,8 @@ impl Effect {
         self.state == EffectState::Prepared && now < self.operation.retry_deadline
             || self.needs_reconciliation()
                 && (self.reconcile_requested
-                    || self.reconcile_attempts < 3 && now < self.operation.retry_deadline)
+                    || self.reconcile_attempts < RECONCILE_READS
+                        && now < self.operation.retry_deadline)
             || self.in_merge_queue()
     }
     /// Azure DevOps refused the vote (a branch policy, e.g. one forbidding the
@@ -140,6 +166,14 @@ impl Effect {
             || self.state == EffectState::Dequeued
                 && self.dequeue.as_ref().is_none_or(|d| !d.reconciled)
     }
+    /// A merge proven unmerged: the same revision may be merged again, through
+    /// every gate, up to [`MAX_MERGE_ATTEMPTS`].
+    pub fn retryable_merge(&self) -> bool {
+        self.action == Action::Merge
+            && self.state == EffectState::Rejected
+            && !self.cancelled
+            && self.not_merged.is_some()
+    }
     fn retryable_dequeue(&self) -> bool {
         self.state == EffectState::Dequeued
             && !self.cancelled
@@ -151,7 +185,8 @@ impl Effect {
 }
 
 /// Whether an earlier `action` effect on `item_id` forbids preparing another.
-/// Only a reconciled merge-queue removal permits a new enqueue, up to [`MAX_ENQUEUES`].
+/// Only a reconciled merge-queue removal permits a new enqueue, up to [`MAX_ENQUEUES`],
+/// and only a merge proven unmerged a new merge, up to [`MAX_MERGE_ATTEMPTS`].
 pub(crate) fn action_taken(effects: &[Effect], item_id: &str, action: Action) -> bool {
     let mut earlier = effects
         .iter()
@@ -160,14 +195,29 @@ pub(crate) fn action_taken(effects: &[Effect], item_id: &str, action: Action) ->
     if earlier.peek().is_none() {
         return false;
     }
-    let mut count = 0;
+    let (mut dequeued, mut unmerged) = (0, 0);
     for effect in earlier {
-        if !effect.retryable_dequeue() {
+        if effect.retryable_dequeue() {
+            dequeued += 1;
+        } else if effect.retryable_merge() {
+            unmerged += 1;
+        } else {
             return true;
         }
-        count += 1;
     }
-    count >= MAX_ENQUEUES
+    dequeued + unmerged >= MAX_MERGE_ATTEMPTS
+}
+
+/// Every merge of `item_id`'s revision was proven unmerged and no attempt is
+/// left: the provider keeps refusing, so the PR needs a human.
+pub(crate) fn merge_attempts_exhausted(effects: &[Effect], item_id: &str) -> bool {
+    let merges: Vec<_> = effects
+        .iter()
+        .filter(|e| e.item_id == item_id && e.action == Action::Merge)
+        .collect();
+    !merges.is_empty()
+        && merges.iter().all(|e| e.retryable_merge())
+        && action_taken(effects, item_id, Action::Merge)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -189,6 +239,13 @@ pub struct Ledger {
     pub finals: Vec<FinalReview>,
     pub effects: Vec<Effect>,
     pub observations: Vec<Observed>,
+}
+
+/// The effect was sent on the PR `observation` reads, in any iteration.
+pub(crate) fn same_pull_request(effect: &Effect, observation: &Observation) -> bool {
+    effect.observation.account_id == observation.account_id
+        && effect.observation.repository_id == observation.repository_id
+        && effect.observation.pull_request_id == observation.pull_request_id
 }
 
 fn same_scope(effect: &Effect, job: &QueueJob) -> bool {
@@ -358,7 +415,11 @@ pub fn synchronize(
         for effect in ledger
             .effects
             .iter_mut()
-            .filter(|e| e.item_id == item_id && matches!(e.state, EffectState::Uncertain))
+            // An earlier iteration's lost write is settled by any read of its PR.
+            .filter(|e| {
+                (e.item_id == item_id || same_pull_request(e, &observation))
+                    && matches!(e.state, EffectState::Uncertain)
+            })
         {
             reconcile(effect, &observation)?;
         }
@@ -485,7 +546,7 @@ pub fn prepare_effect(
             Some(_) => packet::approval_body(&id, &run.basis.repository.provider),
             None => format!("Automated primary final review by PR Sniper.\n\nThis is the acting account's automated vote, not personal review.\n\n<!-- pr-sniper:action:{id} -->\n\n{}", crate::exit_writes::SIGNATURE),
         },
-        state:EffectState::Prepared,error:None,receipt:None,dequeue:None};
+        state:EffectState::Prepared,error:None,receipt:None,dequeue:None,not_merged:None};
     ledger.effects.push(effect.clone());
     store.save_actions(&ledger)?;
     Ok(effect)
@@ -632,11 +693,17 @@ pub fn reconcile(effect: &mut Effect, observation: &Observation) -> Result<(), S
             effect.operation.state = OperationState::Completed;
             effect.operation.next_attempt_at = None;
         }
+        // GitHub merges only the pinned head: a read showing it unmerged (open,
+        // closed or moved on) proves this request did not apply.
         Action::Merge => {
+            effect.state = EffectState::Rejected;
+            effect.not_merged = Some(NotMerged::Reconciled);
             effect.error = Some(
-                "Merge outcome remains unresolved; no replacement request will be submitted."
+                "GitHub shows the pinned head unmerged; the lost merge request did not apply."
                     .into(),
-            )
+            );
+            effect.operation.state = OperationState::ManualRetry;
+            effect.operation.next_attempt_at = None;
         }
     }
     Ok(())
@@ -743,6 +810,12 @@ pub fn finish_effect(
             effect.operation.next_attempt_at = None;
             effect.operation.failure = Some(error.failure.kind);
             effect.error = Some(error.failure.message);
+            if effect.action == Action::Merge && !error.uncertain {
+                effect.not_merged = error
+                    .failure
+                    .refusal
+                    .map(|refusal| NotMerged::Refused { refusal });
+            }
         }
     }
     let merged = effect
@@ -1256,10 +1329,32 @@ pub fn restore(store: &Store) -> Result<(), String> {
     for observed in &mut ledger.observations {
         resume_stopped_transport_observation(observed, now);
     }
+    recover_unresolved_merges(&mut ledger, now);
     if ledger != before {
         store.save_actions(&ledger)?;
     }
     Ok(())
+}
+
+/// Older builds kept a lost merge unresolved for good, even when GitHub showed
+/// the PR open and unmerged. One fresh read now settles it ([`reconcile`]):
+/// unmerged becomes [`NotMerged::Reconciled`] and the normal gated flow retries.
+fn recover_unresolved_merges(ledger: &mut Ledger, now: i64) {
+    let mut items = Vec::new();
+    for effect in ledger.effects.iter_mut().filter(|e| {
+        e.action == Action::Merge && e.state == EffectState::Uncertain && !e.automatic(now)
+    }) {
+        effect.reconcile_requested = true;
+        items.push(effect.item_id.clone());
+    }
+    for observed in ledger
+        .observations
+        .iter_mut()
+        .filter(|o| items.contains(&o.item_id) && o.error.is_some())
+    {
+        observed.failures = 0;
+        observed.retry_at = Some(now);
+    }
 }
 
 /// Older builds stopped observing after three connectivity failures, leaving
@@ -1308,7 +1403,7 @@ fn observation_pending(
     ledger
         .effects
         .iter()
-        .any(|e| e.item_id == item.id && e.automatic(now))
+        .any(|e| same_scope(e, &item.job) && e.automatic(now))
         || packet::open(ledger, &item.id)
         || item.state == State::MachineSignedOff
             && settings

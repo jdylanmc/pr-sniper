@@ -28,6 +28,7 @@ const NOW: i64 = 1_800_000_000;
 mod approve_exits;
 mod fixwave;
 mod legacy_compat;
+mod merge_outcome;
 mod merge_queue;
 mod readiness;
 
@@ -884,6 +885,10 @@ struct Server {
     lost: bool,
     reject: bool,
     unreadable: Option<ConnectionError>,
+    /// GraphQL error `type` GitHub refuses the next merges with; nothing applies.
+    refuse_merge: Option<&'static str>,
+    /// The next merge's response is lost before GitHub applies it.
+    lose_merge: bool,
 }
 impl Transport for Wire {
     fn get(&self, path: &str) -> Result<Response, ConnectionError> {
@@ -982,6 +987,19 @@ impl MutationTransport for Wire {
                 "pullRequest":{"id":"PR_node","headRefOid":server.observation.head,"isInMergeQueue":true}}}}})
         } else if path == "/graphql" {
             let input = &body["variables"]["input"];
+            if let Some(kind) = server.refuse_merge {
+                let refused = json!({"data":{"mergePullRequest":null},"errors":[{"type":kind,
+                    "path":["mergePullRequest"],"message":"2 of 2 required status checks are expected."}]});
+                return Ok(Response {
+                    status: 200,
+                    headers: BTreeMap::new(),
+                    body: serde_json::to_vec(&refused).unwrap(),
+                });
+            }
+            if server.lose_merge {
+                server.lose_merge = false;
+                return Err(ConnectionError::Timeout);
+            }
             assert!(!server.observation.merge_queue);
             assert_eq!(input["expectedHeadOid"], server.observation.head);
             assert_eq!(input["mergeMethod"], "SQUASH");
@@ -1133,6 +1151,8 @@ fn env(store: &Store) -> Env<'_> {
             lost: false,
             unreadable: None,
             reject: false,
+            refuse_merge: None,
+            lose_merge: false,
         }))),
         now: NOW + 20,
         cancel_after_intent: false,
@@ -1760,6 +1780,7 @@ fn failed_observations_back_off_then_wait_for_a_manual_retry_at_the_shared_budge
         retry_after_seconds: None,
         origin: crate::backpressure::Origin::Github,
         duck_setup: false,
+        refusal: None,
         slept_seconds: 0,
         model: None,
         resume: Default::default(),
@@ -1872,6 +1893,7 @@ fn observation_retry_after_and_original_mutation_ownership_survive_retry_request
         retry_after_seconds: Some(60),
         origin: crate::backpressure::Origin::Github,
         duck_setup: false,
+        refusal: None,
         slept_seconds: 0,
         model: None,
         resume: Default::default(),
@@ -2070,6 +2092,8 @@ fn approval_already_given_on_the_head_is_never_posted_again() {
         lost: false,
         reject: false,
         unreadable: None,
+        refuse_merge: None,
+        lose_merge: false,
     })));
     let repo = RemoteRepository {
         id: "100".into(),
@@ -2250,6 +2274,7 @@ fn a_provider_read_being_retried_is_not_a_failure_notice() {
         retry_after_seconds: None,
         origin: crate::backpressure::Origin::Github,
         duck_setup: false,
+        refusal: None,
         slept_seconds: 0,
         model: None,
         resume: Default::default(),
@@ -2274,6 +2299,7 @@ fn read_failure(kind: monitoring::OperationFailure) -> Failure {
         retry_after_seconds: None,
         origin: crate::backpressure::Origin::Github,
         duck_setup: false,
+        refusal: None,
         slept_seconds: 0,
         model: None,
         resume: Default::default(),

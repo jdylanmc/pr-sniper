@@ -243,14 +243,14 @@ Teammate failure shows in Needs attention: cause and which teammate failed, one 
 
 ## Packet pull tools
 
-| Tool                          | Returns                                                                                               |
-| ----------------------------- | ----------------------------------------------------------------------------------------------------- |
-| `read_changes`, `read_source` | Unchanged, byte-compatible. Chunks end on UTF-8 boundaries.                                           |
-| `get_thread`                  | Thread, top-level comment or `description` in full, paged. No id: list ids, paged.                    |
-| `get_checks`                  | CI checks (`id`, name, status, conclusion, `log`), paged. `log=true`: readable with `read_check_log`. |
-| `read_check_log`              | One GitHub Actions job log by `get_checks` `id`. See below.                                           |
-| `list_tree`                   | Paths under a prefix from base or head, sorted, paged.                                                |
-| `search_code`                 | Literal substring in head content of changed files. Snippet <= 200 bytes, `truncated` flag.           |
+| Tool                          | Returns                                                                                                                                                    |
+| ----------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `read_changes`, `read_source` | Unchanged, byte-compatible. Chunks end on UTF-8 boundaries.                                                                                                |
+| `get_thread`                  | Thread, top-level comment or `description` in full, paged. No id: list ids, paged.                                                                         |
+| `get_checks`                  | CI checks (`id`, name, status, conclusion, `log`), paged. `log=true`: readable with `read_check_log`.                                                      |
+| `read_check_log`              | One GitHub Actions job log by `get_checks` `id`. See below.                                                                                                |
+| `list_tree`                   | Paths under a prefix from base or head, sorted, paged.                                                                                                     |
+| `search_code`                 | Literal substring in head content of changed files. Snippet <= 200 bytes, `truncated` flag. Files past the response cap: `too_large`, never a run failure. |
 
 Read-only, bounded (<= 32,000 bytes per response), no network beyond the host client. Long packet text carries a marker with the tool call that fetches the rest. The packet description is not yet in provider reads: the packet says "not available" until the PR snapshot supplies it.
 

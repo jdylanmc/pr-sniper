@@ -821,6 +821,7 @@ fn unresolved() -> Failure {
         cancelled: false,
         message: "GitHub mutation outcome is unresolved. Reconcile the original review; no replacement batch will be created.".into(),
         duck_setup: false,
+        refusal: None,
         slept_seconds: 0,
         model: None,
         kind: OperationFailure::Network,

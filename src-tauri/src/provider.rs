@@ -13,8 +13,8 @@ mod types;
 pub use capability::*;
 pub use readiness::{
     Action, HumanThread, JobLog, MergeMethod, NormalizedComment, NormalizedSnapshot, Observation,
-    OutcomeReceipt, OwnWrites, PrSnapshot, ProviderReview, QuietThread, SnapshotCheck,
-    SnapshotComment, SnapshotReview, SnapshotThread, StateMarks, BEHIND_BASE,
+    OutcomeReceipt, OwnWrites, PrSnapshot, ProviderRefusal, ProviderReview, QuietThread,
+    SnapshotCheck, SnapshotComment, SnapshotReview, SnapshotThread, StateMarks, BEHIND_BASE,
 };
 pub use threads::{Comment, Ownership, PrLevelThread, Provenance, Thread, TopComment};
 pub use types::*;

@@ -758,16 +758,17 @@ pub fn settle(
         if effects
             .iter()
             .any(|e| e.refused(&run.basis.repository.provider))
+            || crate::actions::merge_attempts_exhausted(&ledger.effects, item_id)
         {
             // A provider refusal is final: no re-review would change it.
             settle_as(&mut ledger.finals[index], Settlement::Refused);
             changed = true;
             continue;
         }
-        if effects
-            .iter()
-            .any(|e| matches!(e.state, EffectState::Rejected | EffectState::Stale))
-        {
+        // A merge proven unmerged is sent again through every gate, not re-reviewed.
+        if effects.iter().any(|e| {
+            matches!(e.state, EffectState::Rejected | EffectState::Stale) && !e.retryable_merge()
+        }) {
             failed.push((index, job));
             continue;
         }

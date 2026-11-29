@@ -434,11 +434,16 @@ pub(crate) fn record_observation(
 ) -> Result<(), String> {
     let mut ledger = store.load_actions()?;
     let mut reconciling = false;
-    for effect in ledger
-        .effects
-        .iter_mut()
-        .filter(|e| e.item_id == item_id && e.needs_reconciliation())
-    {
+    // Only automatic or requested reads count: a later heartbeat read of a PR
+    // never spends attempts it has no budget for.
+    for effect in ledger.effects.iter_mut().filter(|e| {
+        (e.item_id == item_id
+            || observed
+                .as_ref()
+                .is_ok_and(|o| crate::actions::same_pull_request(e, o)))
+            && e.needs_reconciliation()
+            && e.automatic(now)
+    }) {
         effect.reconcile_attempts = effect.reconcile_attempts.saturating_add(1);
         effect.reconcile_requested = false;
         reconciling = true;
@@ -476,10 +481,10 @@ pub(crate) fn next_target(store: &Store, now: i64) -> Result<Option<queue::Item>
                     None => {
                         now.saturating_sub(o.at) >= crate::wake::HEARTBEAT_SECONDS
                             || ledger.effects.iter().any(|e| {
-                                e.item_id == item.id
-                                    && (e.state == EffectState::Prepared
-                                        || e.reconcile_requested
-                                        || e.needs_reconciliation())
+                                e.item_id == item.id && e.state == EffectState::Prepared
+                                    || same_scope(e, &item.job)
+                                        && e.needs_reconciliation()
+                                        && e.automatic(now)
                             })
                     }
                 })

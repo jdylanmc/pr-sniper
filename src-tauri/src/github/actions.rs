@@ -5,8 +5,8 @@ use super::{
     ConnectionError,
 };
 pub use crate::provider::{
-    Action, HumanThread, MergeMethod, Observation, OutcomeReceipt as Receipt, ProviderReview,
-    BEHIND_BASE,
+    Action, HumanThread, MergeMethod, Observation, OutcomeReceipt as Receipt, ProviderRefusal,
+    ProviderReview, BEHIND_BASE,
 };
 use crate::provider::{CommentReader, ReadinessReader, ReviewerOutcome};
 use crate::{publication::WriteFailure, review::Failure};
@@ -53,6 +53,57 @@ fn complete(value: &Value) -> Result<&Vec<Value>, ConnectionError> {
         return Err(ConnectionError::IncompleteRead);
     }
     Ok(nodes)
+}
+
+/// A GraphQL mutation's `errors`, if any. Mutations are atomic: a null payload
+/// whose every error carries a refusal `type` was refused whole, so nothing was
+/// applied and the failure is certain, typed by that `type`. Anything else (an
+/// untyped or server error, a partial payload) may have applied: uncertain.
+fn mutation_errors(value: &Value, field: &str) -> Option<WriteFailure> {
+    let errors = value.get("errors").filter(|e| !e.is_null())?;
+    let list = errors.as_array();
+    if list.is_some_and(Vec::is_empty) {
+        return None;
+    }
+    let refusals: Option<Vec<ProviderRefusal>> = list.and_then(|list| {
+        list.iter()
+            .map(|e| e["type"].as_str().and_then(ProviderRefusal::graphql))
+            .collect()
+    });
+    let payload_absent = value["data"].is_null() || value["data"][field].is_null();
+    match refusals.filter(|_| payload_absent) {
+        Some(refusals) => {
+            let refusal = refusals[0];
+            let mut failure = Failure::permanent(match refusal {
+                ProviderRefusal::Forbidden | ProviderRefusal::InsufficientScopes => {
+                    "GitHub refused the write for this account; nothing was applied."
+                }
+                ProviderRefusal::NotFound => {
+                    "GitHub could not find the pull request; nothing was applied."
+                }
+                ProviderRefusal::Unprocessable => {
+                    "GitHub refused the exact-head write; nothing was applied."
+                }
+            });
+            if matches!(
+                refusal,
+                ProviderRefusal::Forbidden | ProviderRefusal::InsufficientScopes
+            ) {
+                failure.kind = crate::monitoring::OperationFailure::Permission;
+            }
+            failure.refusal = Some(refusal);
+            Some(WriteFailure {
+                failure,
+                uncertain: false,
+            })
+        }
+        None => Some(WriteFailure {
+            failure: Failure::permanent(
+                "GitHub could not confirm the exact-head write; reconciliation is required.",
+            ),
+            uncertain: true,
+        }),
+    }
 }
 
 impl<T: QueryTransport> ReadinessReader for GithubClient<T> {
@@ -416,11 +467,8 @@ impl<T: MutationTransport> ReviewerOutcome for GithubClient<T> {
             failure: e.into(),
             uncertain: true,
         })?;
-        if value
-            .get("errors")
-            .is_some_and(|e| !e.is_null() && e.as_array().is_none_or(|a| !a.is_empty()))
-        {
-            return Err(WriteFailure{failure:Failure::permanent("GitHub rejected or could not confirm the exact-head merge; reconciliation is required."),uncertain:true});
+        if let Some(failure) = mutation_errors(&value, "mergePullRequest") {
+            return Err(failure);
         }
         let parsed = (|| {
             let data = &value["data"]["mergePullRequest"];
@@ -470,16 +518,8 @@ impl<T: MutationTransport> GithubClient<T> {
             failure: e.into(),
             uncertain: true,
         })?;
-        if value
-            .get("errors")
-            .is_some_and(|e| !e.is_null() && e.as_array().is_none_or(|a| !a.is_empty()))
-        {
-            return Err(WriteFailure {
-                failure: Failure::permanent(
-                    "GitHub rejected or could not confirm the exact-head enqueue; reconciliation is required.",
-                ),
-                uncertain: true,
-            });
+        if let Some(failure) = mutation_errors(&value, "enqueuePullRequest") {
+            return Err(failure);
         }
         let parsed = (|| {
             let data = &value["data"]["enqueuePullRequest"];
