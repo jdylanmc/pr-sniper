@@ -109,7 +109,11 @@ export interface QueueItem {
   refusal?: {
     action: "approve" | "merge";
     refusal?:
-      "unprocessable" | "forbidden" | "not_found" | "insufficient_scopes";
+      | "unprocessable"
+      | "forbidden"
+      | "not_found"
+      | "insufficient_scopes"
+      | "merge_failed";
     scope?: "workflow";
     message: string;
   } | null;
@@ -141,6 +145,8 @@ export interface QueueItem {
   retry_all?: boolean;
   // Signed off but not mergeable now: waits for the author, out of Ready.
   hold?: Hold | null;
+  // `hold: stack`: the nearest open PR below in its GitHub stack.
+  hold_on?: number | null;
   // The primary's exit and the host effect it still has in flight.
   exit?: ExitName | null;
   progress?: Progress | null;

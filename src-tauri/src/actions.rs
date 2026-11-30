@@ -116,6 +116,10 @@ pub enum NotMerged {
     /// The response was lost; a later read shows the PR not merged at the pinned
     /// head (still open, closed, or moved to another head).
     Reconciled,
+    /// GitHub refused the GraphQL merge (`UNPROCESSABLE`) of a PR a later read
+    /// shows stacked: a stacked PR merges only through the asynchronous merge.
+    /// Spends no attempt; the next merge goes through it, through every gate.
+    StackRequiresAsync,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -145,9 +149,31 @@ pub struct Effect {
     /// never a decision input. Absent on refusals older builds recorded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refusal_message: Option<String>,
+    /// GitHub's asynchronous merge request this merge sent (stacked PRs).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merge_request: Option<crate::provider::MergeRequest>,
 }
 
 impl Effect {
+    /// An asynchronous merge GitHub accepted and is still running: its result is
+    /// read with each observation, at the heartbeat pace, until the retry window ends.
+    pub fn merge_pending(&self) -> bool {
+        self.state == EffectState::Uncertain
+            && self.merge_request.as_ref().is_some_and(|r| r.pending)
+    }
+    /// A classic GraphQL merge GitHub refused `UNPROCESSABLE`, not yet checked
+    /// against the PR's stack membership.
+    fn classic_unprocessable(&self) -> bool {
+        self.action == Action::Merge
+            && self.merge_request.is_none()
+            && !self.observation.stack.stacked()
+            && matches!(
+                self.not_merged,
+                Some(NotMerged::Refused {
+                    refusal: crate::provider::ProviderRefusal::Unprocessable
+                })
+            )
+    }
     pub fn needs_reconciliation(&self) -> bool {
         self.state == EffectState::Uncertain
             || self.state == EffectState::Confirmed && self.error.is_some()
@@ -201,7 +227,7 @@ impl Effect {
     /// more, so its reason is recorded.
     fn counted_merge(&self) -> bool {
         match self.not_merged {
-            Some(NotMerged::MissingScope { .. }) => false,
+            Some(NotMerged::MissingScope { .. } | NotMerged::StackRequiresAsync) => false,
             Some(NotMerged::Refused { .. }) => self.refusal_message.is_some(),
             _ => true,
         }
@@ -520,6 +546,22 @@ pub fn synchronize(
         .ok()
         .filter(|o| o.state == "MERGED" || o.state == "CLOSED")
         .cloned();
+    let mut reclassified = false;
+    if let Ok(observation) = &observation {
+        if observation.stack.stacked() {
+            for effect in ledger
+                .effects
+                .iter_mut()
+                .filter(|e| same_pull_request(e, observation) && e.classic_unprocessable())
+            {
+                effect.not_merged = Some(NotMerged::StackRequiresAsync);
+                reclassified = true;
+            }
+        }
+    }
+    if reclassified {
+        reopen_refusals(store, &mut ledger)?;
+    }
     if let Ok(observation) = observation {
         for effect in ledger
             .effects
@@ -653,7 +695,7 @@ pub fn prepare_effect(
             Some(_) => packet::approval_body(&id, &run.basis.repository.provider),
             None => format!("Automated primary final review by PR Sniper.\n\nThis is the acting account's automated vote, not personal review.\n\n<!-- pr-sniper:action:{id} -->\n\n{}", crate::exit_writes::SIGNATURE),
         },
-        state:EffectState::Prepared,error:None,receipt:None,dequeue:None,not_merged:None,refusal_message:None};
+        state:EffectState::Prepared,error:None,receipt:None,dequeue:None,not_merged:None,refusal_message:None,merge_request:None};
     ledger.effects.push(effect.clone());
     store.save_actions(&ledger)?;
     Ok(effect)
@@ -773,6 +815,7 @@ pub fn reconcile(effect: &mut Effect, observation: &Observation) -> Result<(), S
                         head: review.head.clone(),
                         action: Action::Approve,
                         merge_commit: None,
+                        merge_request: None,
                     },
                 );
             } else {
@@ -781,6 +824,15 @@ pub fn reconcile(effect: &mut Effect, observation: &Observation) -> Result<(), S
                         .into(),
                 );
             }
+        }
+        // GitHub is still merging our asynchronous request: its result settles it.
+        Action::Merge
+            if effect.merge_pending()
+                && observation.state == "OPEN"
+                && !observation.in_merge_queue
+                && observation.head == effect.observation.head =>
+        {
+            effect.error = Some(MERGE_RUNNING.into());
         }
         Action::Merge if observation.state == "MERGED" => {
             // A provider lifecycle read proves merge, not attribution to a lost mutation.
@@ -879,6 +931,99 @@ pub fn accept(effect: &mut Effect, receipt: Receipt) {
     effect.error = None;
 }
 
+pub(crate) const MERGE_RUNNING: &str =
+    "GitHub accepted the merge and is still running it; its result is read by request ID.";
+
+/// Settle a running asynchronous merge by its result. `Unavailable` (expired)
+/// leaves it to a PR read ([`reconcile`]).
+pub fn apply_merge_result(effect: &mut Effect, result: crate::provider::MergeResult) {
+    use crate::provider::{MergeRequest, MergeResult};
+    let Some((uuid, adopted)) = effect
+        .merge_request
+        .as_ref()
+        .filter(|_| effect.merge_pending())
+        .map(|r| (r.uuid.clone(), r.adopted))
+    else {
+        return;
+    };
+    let finished = || MergeRequest {
+        uuid: uuid.clone(),
+        pending: false,
+        adopted,
+    };
+    // A request this one did not start finishes unattributed: it stays followed
+    // until a PR read shows it merged or queued ([`reconcile`]).
+    if adopted && matches!(result, MergeResult::Merged { .. } | MergeResult::Enqueued) {
+        return;
+    }
+    let receipt = |merge_commit| Receipt {
+        id: uuid.clone(),
+        actor_id: effect.observation.account_id.clone(),
+        head: effect.observation.head.clone(),
+        action: Action::Merge,
+        merge_commit,
+        merge_request: Some(finished()),
+    };
+    match result {
+        MergeResult::Pending => {}
+        MergeResult::Merged { commit } => {
+            let receipt = receipt(Some(commit));
+            effect.merge_request = receipt.merge_request.clone();
+            accept(effect, receipt);
+        }
+        MergeResult::Enqueued => {
+            let receipt = receipt(None);
+            effect.merge_request = receipt.merge_request.clone();
+            accept(effect, receipt);
+            effect.state = EffectState::Queued;
+        }
+        MergeResult::Failed { message } => {
+            effect.merge_request = Some(finished());
+            effect.state = EffectState::Rejected;
+            effect.not_merged = Some(NotMerged::Refused {
+                refusal: crate::provider::ProviderRefusal::MergeFailed,
+            });
+            effect.refusal_message = Some(message);
+            effect.error = Some("GitHub's asynchronous merge failed; nothing was merged.".into());
+            effect.operation.state = OperationState::ManualRetry;
+            effect.operation.next_attempt_at = None;
+            effect.operation.failure = Some(monitoring::OperationFailure::Permanent);
+        }
+        MergeResult::Unavailable => effect.merge_request = Some(finished()),
+    }
+}
+
+/// Running asynchronous merges on `job`'s PR: `(effect id, request UUID)`.
+pub(crate) fn running_merges(
+    store: &Store,
+    job: &QueueJob,
+) -> Result<Vec<(String, String)>, String> {
+    Ok(store
+        .load_actions()?
+        .effects
+        .into_iter()
+        .filter(|e| same_scope(e, job) && e.merge_pending())
+        .filter_map(|e| Some((e.id, e.merge_request?.uuid)))
+        .collect())
+}
+
+/// Record read results of running asynchronous merges ([`apply_merge_result`]).
+pub(crate) fn record_merge_results(
+    store: &Store,
+    results: Vec<(String, crate::provider::MergeResult)>,
+) -> Result<(), String> {
+    if results.is_empty() {
+        return Ok(());
+    }
+    let mut ledger = store.load_actions()?;
+    for (id, result) in results {
+        if let Some(effect) = ledger.effects.iter_mut().find(|e| e.id == id) {
+            apply_merge_result(effect, result);
+        }
+    }
+    store.save_actions(&ledger)
+}
+
 pub fn finish_effect(
     store: &Store,
     id: &str,
@@ -902,9 +1047,21 @@ pub fn finish_effect(
             {
                 return Err("Provider receipt does not match this frozen action.".into());
             }
-            accept(effect, receipt);
-            if effect.action == Action::Merge && effect.observation.merge_queue {
-                effect.state = EffectState::Queued;
+            effect.merge_request = receipt.merge_request.clone();
+            if effect.merge_pending() {
+                // Accepted, still running: the observation reads its result.
+                effect.operation.state = OperationState::ManualRetry;
+                effect.operation.next_attempt_at = None;
+                effect.error = Some(MERGE_RUNNING.into());
+            } else {
+                // An asynchronous merge without a commit was enqueued.
+                let queued = effect.action == Action::Merge
+                    && (effect.observation.merge_queue
+                        || receipt.merge_request.is_some() && receipt.merge_commit.is_none());
+                accept(effect, receipt);
+                if queued {
+                    effect.state = EffectState::Queued;
+                }
             }
         }
         Err(error) => {
@@ -957,6 +1114,20 @@ pub fn verify_after_effect(
     effect: &Effect,
     observed: Result<Observation, Failure>,
 ) -> Result<(), Failure> {
+    // A merge GitHub is still running has nothing to corroborate yet; an
+    // asynchronous merge that was enqueued is checked like an enqueue.
+    let (running, queued) = store
+        .load_actions()
+        .map_err(Failure::permanent)?
+        .effects
+        .iter()
+        .find(|e| e.id == effect.id)
+        .map_or((false, false), |e| {
+            (e.merge_pending(), e.state == EffectState::Queued)
+        });
+    if running {
+        return Ok(());
+    }
     let checked = observed.map_err(|e| e.message).and_then(|current| {
         // A queued merge may land after other entries moved the base.
         if current.account_id != effect.observation.account_id
@@ -975,7 +1146,7 @@ pub fn verify_after_effect(
                 .find(|f| f.id == effect.final_id)
                 .ok_or("Original final review unavailable.")?;
             ready(store, run, &current, Action::Approve)?;
-        } else if effect.observation.merge_queue {
+        } else if effect.observation.merge_queue || queued {
             if current.state != "MERGED" && !current.in_merge_queue {
                 return Err(
                     "Provider merge queue entry could not be corroborated after the request."
@@ -1152,6 +1323,10 @@ pub fn project(store: &Store, snapshot: &mut queue::Snapshot) -> Result<(), Stri
                     }
                 }
             }
+            // The merge waits for the PRs below in its stack ([`queue::hold`]).
+            if permissions.merge && observation.head == item.job.head_sha {
+                item.hold_on = observation.stack.waiting_on();
+            }
             if observation.state == "MERGED" && item.state != State::Closed {
                 item.state = State::Merged;
                 item.summary="GitHub confirms this PR merged. Provider receipts identify any confirmed PR Sniper action; personal review is not inferred.";
@@ -1252,11 +1427,11 @@ pub fn project(store: &Store, snapshot: &mut queue::Snapshot) -> Result<(), Stri
         {
             item.state = State::Merged;
             item.summary="GitHub confirmed the recorded PR Sniper merge. Personal human review is not inferred.";
-        } else if ledger
-            .effects
-            .iter()
-            .any(|e| same_scope(e, &item.job) && e.state == EffectState::Uncertain)
-            && item.state != State::Merged
+        } else if ledger.effects.iter().any(|e| {
+            same_scope(e, &item.job)
+                && e.state == EffectState::Uncertain
+                && !(e.merge_pending() && e.automatic(now))
+        }) && item.state != State::Merged
             && item.state != State::Closed
         {
             item.state = State::Failed;
@@ -1335,6 +1510,9 @@ pub fn project(store: &Store, snapshot: &mut queue::Snapshot) -> Result<(), Stri
                         Some(crate::exits::gates::MergeBlock::Conflicts) => {
                             queue::Progress::MergePendingConflicts
                         }
+                        Some(crate::exits::gates::MergeBlock::Stack) => {
+                            queue::Progress::MergePendingStack
+                        }
                         None => queue::Progress::Merging,
                     })
                 } else {
@@ -1367,6 +1545,7 @@ pub fn project(store: &Store, snapshot: &mut queue::Snapshot) -> Result<(), Stri
                         | queue::Progress::Merging
                         | queue::Progress::MergePendingBehindBase
                         | queue::Progress::MergePendingConflicts
+                        | queue::Progress::MergePendingStack
                 )
             )
         {
@@ -1462,7 +1641,7 @@ pub fn restore(store: &Store) -> Result<(), String> {
         resume_stopped_transport_observation(observed, now);
     }
     recover_unresolved_merges(&mut ledger, now);
-    reopen_unrecorded_refusals(store, &mut ledger)?;
+    reopen_refusals(store, &mut ledger)?;
     if ledger != before {
         store.save_actions(&ledger)?;
     }
@@ -1490,11 +1669,12 @@ fn recover_unresolved_merges(ledger: &mut Ledger, now: i64) {
     }
 }
 
-/// Older builds parked a PR GitHub refused to merge three times without keeping
-/// GitHub's reason. Those refusals spend no attempt now ([`Effect::counted_merge`]),
-/// so the final watches again and the next merge, through every gate, records
-/// the reason. Only while the reviewed state is unchanged: else a review follows.
-fn reopen_unrecorded_refusals(store: &Store, ledger: &mut Ledger) -> Result<(), String> {
+/// Refusals that spend no attempt now ([`Effect::counted_merge`]) reopen the
+/// final they parked, so the next merge goes through every gate: older builds'
+/// refusals without GitHub's reason (recorded now), and GraphQL refusals of a
+/// stacked PR (merged through the asynchronous merge now). Only while the
+/// reviewed state is unchanged: else a review follows.
+fn reopen_refusals(store: &Store, ledger: &mut Ledger) -> Result<(), String> {
     let states = store.load_pr_states()?;
     for index in 0..ledger.finals.len() {
         let run = &ledger.finals[index];
@@ -1504,6 +1684,7 @@ fn reopen_unrecorded_refusals(store: &Store, ledger: &mut Ledger) -> Result<(), 
         let own = || ledger.effects.iter().filter(|e| e.final_id == run.id);
         let unrecorded = own().any(|e| {
             matches!(e.not_merged, Some(NotMerged::Refused { .. })) && e.refusal_message.is_none()
+                || e.not_merged == Some(NotMerged::StackRequiresAsync)
         });
         if run.cancelled
             || approval.settlement != Some(packet::Settlement::Refused)
@@ -1571,6 +1752,7 @@ fn observation_pending(
         .iter()
         .any(|e| same_scope(e, &item.job) && e.automatic(now))
         || packet::open(ledger, &item.id)
+        || stack_unread(item, ledger)
         || item.state == State::MachineSignedOff
             && settings
                 .repositories
@@ -1587,6 +1769,24 @@ fn observation_pending(
                 .effects
                 .iter()
                 .any(|e| same_scope(e, &item.job) && e.state == EffectState::Uncertain)
+}
+
+/// A classic merge refused `UNPROCESSABLE` on a PR whose stack membership no
+/// read has shown yet (older builds): one read decides whether it was a stack.
+fn stack_unread(item: &queue::Item, ledger: &Ledger) -> bool {
+    ledger
+        .effects
+        .iter()
+        .any(|e| same_scope(e, &item.job) && e.classic_unprocessable())
+        && ledger
+            .observations
+            .iter()
+            .find(|o| o.item_id == item.id)
+            .is_none_or(|o| {
+                o.observation
+                    .as_ref()
+                    .is_none_or(|o| o.stack == crate::provider::Stack::Unknown)
+            })
 }
 
 fn observation_retry_blocker(

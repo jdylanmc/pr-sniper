@@ -16,6 +16,7 @@ use std::collections::{BTreeMap, BTreeSet};
 pub enum Request {
     Post(Value),
     Patch(Value),
+    Put(Value),
     Delete,
 }
 

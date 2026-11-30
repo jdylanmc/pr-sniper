@@ -23,6 +23,9 @@ pub enum MergeBlock {
     /// Branch protection requires an up-to-date branch and the head is behind base.
     BehindBase,
     Conflicts,
+    /// An open PR sits below this one in its GitHub stack. Not the author's to
+    /// fix: the stack merges bottom-up, so it clears when the PRs below merge.
+    Stack,
 }
 
 impl MergeBlock {
@@ -30,6 +33,7 @@ impl MergeBlock {
         match self {
             Self::BehindBase => "behind base",
             Self::Conflicts => "conflicts",
+            Self::Stack => "stack",
         }
     }
 }
@@ -129,17 +133,21 @@ impl Facts {
         actionable.mergeable = "MERGEABLE".into();
         actionable.merge_state = "CLEAN".into();
         actionable.review_decision = Some("APPROVED".into());
+        actionable.stack = crate::provider::Stack::Unstacked;
         let conflicts = o.mergeable == "CONFLICTING" || o.merge_state == "DIRTY";
         let merge_pending = if conflicts {
             Some(MergeBlock::Conflicts)
         } else if o.merge_state == "BEHIND" && !o.merge_queue {
             Some(MergeBlock::BehindBase)
+        } else if o.stack.waiting_on().is_some() {
+            Some(MergeBlock::Stack)
         } else {
             None
         };
         let mut mergeable = o.clone();
         mergeable.mergeable = "MERGEABLE".into();
         mergeable.merge_state = "CLEAN".into();
+        mergeable.stack = crate::provider::Stack::Unstacked;
         if conflicts && ci_not_run(o) {
             mergeable.checks = Some("SUCCESS".into());
         }
@@ -576,7 +584,12 @@ pub fn lgtm_denial(input: &GateInput) -> Option<String> {
             LgtmAction::Ready => None,
             LgtmAction::Approve => approve_denial(&approvable),
             // Self-authored: nothing to approve, so the merge is the whole action.
-            LgtmAction::Merge if f.author_is_acting => merge_denial(input),
+            // A stack below clears by itself (bottom-up), so it never refuses the sign-off.
+            LgtmAction::Merge
+                if f.author_is_acting && f.merge_pending != Some(MergeBlock::Stack) =>
+            {
+                merge_denial(input)
+            }
             LgtmAction::Merge => merge_denial(&approvable),
         };
     })

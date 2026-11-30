@@ -543,6 +543,7 @@ impl Readiness {
             merged_at: None,
             merge_commit: None,
             author_may_approve: true,
+            stack: crate::provider::Stack::Unstacked,
         }
     }
 

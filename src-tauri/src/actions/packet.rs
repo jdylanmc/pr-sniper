@@ -62,6 +62,9 @@ pub struct MergePending {
     /// GitHub ran no checks for the head because of the conflicts.
     #[serde(default)]
     pub ci_not_run: bool,
+    /// [`gates::MergeBlock::Stack`]: the nearest open PR below in the stack.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub downstack: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -820,6 +823,9 @@ pub fn settle(
                 reason,
                 ci_not_run: reason == gates::MergeBlock::Conflicts
                     && gates::ci_not_run(observation),
+                downstack: (reason == gates::MergeBlock::Stack)
+                    .then(|| observation.stack.waiting_on())
+                    .flatten(),
             });
         let settle = (approve_done && merge_done).then(|| Settle {
             final_id: run.id.clone(),

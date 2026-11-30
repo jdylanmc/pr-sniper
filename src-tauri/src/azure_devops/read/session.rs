@@ -750,6 +750,7 @@ impl ReviewerOutcome for Session {
             head: head.to_owned(),
             action: Action::Approve,
             merge_commit: None,
+            merge_request: None,
         };
         let client = &self.0.client;
         self.0.runtime.block_on(async {
@@ -780,6 +781,8 @@ impl ReviewerOutcome for Session {
 
     fn merge_exact(
         &self,
+        _repository: &RemoteRepository,
+        _number: u64,
         _observation: &Observation,
         _request_id: &str,
     ) -> Result<OutcomeReceipt, WriteFailure> {

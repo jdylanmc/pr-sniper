@@ -31,6 +31,7 @@ mod legacy_compat;
 mod merge_outcome;
 mod merge_queue;
 mod readiness;
+mod stacked_merge;
 
 fn output() -> ReviewResult {
     serde_json::from_value(json!({"reviewed_base_sha":"b".repeat(40),"output":{"synopsis":"Review completed.",
@@ -564,6 +565,7 @@ fn observed() -> Observation {
         merged_at: None,
         merge_commit: None,
         author_may_approve: false,
+        stack: crate::provider::Stack::Unstacked,
     }
 }
 /// A packet approve exit adopted as a final: the only final that authorizes actions.
@@ -607,6 +609,7 @@ fn retention_waits_for_uncertain_actions_then_discards_all_final_detail_copies()
         head: observed().head,
         action: Action::Approve,
         merge_commit: None,
+        merge_request: None,
     };
     finish_effect(
         &store,
@@ -893,6 +896,25 @@ struct Server {
     merge_scopes: Option<&'static str>,
     /// The PR's changed file paths.
     files: Vec<&'static str>,
+    /// Answers to `merge-async` requests, in order: status and body.
+    merge_async: std::collections::VecDeque<(u16, Value)>,
+    /// Answers to asynchronous merge result reads, in order; none left: 404.
+    merge_results: std::collections::VecDeque<Value>,
+}
+impl Server {
+    /// GitHub's state once an asynchronous merge answers `value`.
+    fn apply_async(&mut self, value: &Value) {
+        match value["status"].as_str() {
+            Some("merged") => {
+                self.observation.state = "MERGED".into();
+                self.observation.merged_by = Some("22".into());
+                self.observation.merge_commit =
+                    value["details"]["sha"].as_str().map(str::to_string);
+            }
+            Some("enqueued") => self.observation.in_merge_queue = true,
+            _ => {}
+        }
+    }
 }
 impl Transport for Wire {
     fn get(&self, path: &str) -> Result<Response, ConnectionError> {
@@ -909,6 +931,25 @@ impl Transport for Wire {
         })).collect::<Vec<_>>())
         } else if path.contains("/comments?") || path == "/repos/example/repo/rules/branches/main" {
             json!([])
+        } else if path.starts_with("/repos/example/repo/pulls/1/merge-async/") {
+            drop(server);
+            let mut server = self.0.lock().unwrap();
+            let next = server.merge_results.pop_front();
+            if let Some(value) = &next {
+                server.apply_async(value);
+            }
+            return Ok(match next {
+                Some(value) => Response {
+                    status: 200,
+                    headers: BTreeMap::new(),
+                    body: serde_json::to_vec(&value).unwrap(),
+                },
+                None => Response {
+                    status: 404,
+                    headers: BTreeMap::new(),
+                    body: b"{}".to_vec(),
+                },
+            });
         } else {
             panic!("Unexpected read {path}")
         };
@@ -951,6 +992,22 @@ impl QueryTransport for Wire {
             .as_ref()
             .map(|id| json!({"databaseId":id.parse::<u64>().unwrap()})));
         pull["baseRefName"] = json!(o.base_name);
+        if let crate::provider::Stack::Member {
+            position,
+            downstack,
+        } = &o.stack
+        {
+            let mut nodes: Vec<_> = downstack
+                .iter()
+                .enumerate()
+                .map(|(i, number)| json!({"position": i + 1, "pullRequest": {"number": number, "state": "OPEN"}}))
+                .collect();
+            nodes.push(
+                json!({"position": position, "pullRequest": {"number": 1, "state": o.state}}),
+            );
+            pull["stackEntry"] = json!({"position": position});
+            pull["stack"] = json!({"entries": {"totalCount": nodes.len(), "pageInfo": {"hasNextPage": false}, "nodes": nodes}});
+        }
         // The one context carries the fixture's rollup: CI is judged from contexts.
         let (status, conclusion) = match o.checks.as_deref() {
             Some("SUCCESS") | None => ("COMPLETED", json!("SUCCESS")),
@@ -977,6 +1034,25 @@ impl QueryTransport for Wire {
 }
 impl MutationTransport for Wire {
     fn mutate(&self, path: &str, request: Request) -> Result<Response, ConnectionError> {
+        if let Request::Put(body) = request {
+            assert_eq!(path, "/repos/example/repo/pulls/1/merge-async");
+            let mut server = self.0.lock().unwrap();
+            server.writes.push((path.into(), body));
+            if server.lose_merge {
+                server.lose_merge = false;
+                return Err(ConnectionError::Timeout);
+            }
+            let (status, value) = server.merge_async.pop_front().expect("merge-async answer");
+            server.apply_async(&value);
+            return Ok(Response {
+                status,
+                headers: server
+                    .merge_scopes
+                    .map(|scopes| BTreeMap::from([("x-oauth-scopes".into(), scopes.into())]))
+                    .unwrap_or_default(),
+                body: serde_json::to_vec(&value).unwrap(),
+            });
+        }
         let Request::Post(body) = request else {
             panic!("No deletion or bypass allowed")
         };
@@ -1143,7 +1219,15 @@ impl host::ActionEnvironment for Env<'_> {
                 &effect.observation.head,
                 &effect.body,
             ),
-            Action::Merge => client.merge_exact(&effect.observation, &effect.id),
+            Action::Merge => client.merge_exact(
+                &RemoteRepository {
+                    id: "100".into(),
+                    name: "example/repo".into(),
+                },
+                1,
+                &effect.observation,
+                &effect.id,
+            ),
         }
     }
     fn finish(
@@ -1175,6 +1259,8 @@ fn env(store: &Store) -> Env<'_> {
             lose_merge: false,
             merge_scopes: None,
             files: Vec::new(),
+            merge_async: Default::default(),
+            merge_results: Default::default(),
         }))),
         now: NOW + 20,
         cancel_after_intent: false,
@@ -1954,7 +2040,8 @@ fn observation_retry_after_and_original_mutation_ownership_survive_retry_request
             actor_id: "22".into(),
             head: "a".repeat(40),
             action: Action::Approve,
-            merge_commit: None
+            merge_commit: None,
+            merge_request: None,
         })
     )
     .is_err());
@@ -2118,6 +2205,8 @@ fn approval_already_given_on_the_head_is_never_posted_again() {
         lose_merge: false,
         merge_scopes: None,
         files: Vec::new(),
+        merge_async: Default::default(),
+        merge_results: Default::default(),
     })));
     let repo = RemoteRepository {
         id: "100".into(),
