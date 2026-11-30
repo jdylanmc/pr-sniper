@@ -422,11 +422,9 @@ pub fn synchronize(
         {
             reconcile(effect, &observation)?;
         }
-        for effect in ledger
-            .effects
-            .iter_mut()
-            .filter(|e| e.item_id == item_id && e.in_merge_queue())
-        {
+        for effect in ledger.effects.iter_mut().filter(|e| {
+            (e.item_id == item_id || same_pull_request(e, &observation)) && e.in_merge_queue()
+        }) {
             observe_queue(effect, &observation, now);
         }
         for effect in ledger.effects.iter_mut().filter(|e| {

@@ -419,3 +419,28 @@ fn an_unclassified_failure_is_notified_while_a_merge_sits_in_the_queue() {
     assert_eq!(merges(&store)[0].state, EffectState::Queued);
     assert_eq!(notified(&store), [crate::notifications::Category::Failure]);
 }
+
+#[test]
+fn an_earlier_iterations_queued_merge_is_followed_by_reads_of_the_same_pr() {
+    let (_root, store, item) = fixture(1, true, true);
+    let env = enqueue(&store, &item);
+    let mut ledger = store.load_actions().unwrap();
+    for effect in &mut ledger.effects {
+        effect.item_id = "iteration-earlier".into();
+    }
+    store.save_actions(&ledger).unwrap();
+    // A new head drops the PR from the queue; only the current item is read.
+    {
+        let mut server = env.wire.0.lock().unwrap();
+        server.observation.head = "d".repeat(40);
+        server.observation.in_merge_queue = false;
+    }
+    sync(&store, &item, &env, NOW + 30);
+    sync(&store, &item, &env, NOW + 90);
+    let merge = merges(&store).remove(0);
+    assert_eq!(merge.state, EffectState::Dequeued);
+    let dequeue = merge.dequeue.clone().unwrap();
+    assert_eq!(dequeue.cause, DequeueCause::HeadChanged);
+    assert!(dequeue.reconciled);
+    assert!(!merge.automatic(NOW + 91));
+}

@@ -556,12 +556,12 @@ pub fn ready(
     // (comment, thread, review, base) revokes it before its first effect.
     let untouched = !ledger.effects.iter().any(|e| e.final_id == run.id);
     // A merge re-sent after one proven unmerged still needs the reviewed state.
-    if action == Action::Merge
+    let replacing = action == Action::Merge
         && ledger
             .effects
             .iter()
-            .any(|e| e.final_id == run.id && e.retryable_merge())
-    {
+            .any(|e| e.final_id == run.id && e.retryable_merge());
+    if replacing {
         let packet = run.packet.as_ref().ok_or(REPLACEMENT_STALE)?;
         if packet.settled
             || store.load_pr_states()?.state_seq(&Binding::job(job)) != packet.state_seq
@@ -575,11 +575,16 @@ pub fn ready(
         let quiet = states
             .get(&binding)
             .map_or(&[][..], |r| r.quiet_threads.as_slice());
-        if untouched
+        if (untouched || replacing)
             && (states.state_seq(&binding) != packet.state_seq
                 || discussion_moved(run, observation, quiet))
         {
-            return Err(LGTM_REVOKED.into());
+            return Err(if untouched {
+                LGTM_REVOKED
+            } else {
+                REPLACEMENT_STALE
+            }
+            .into());
         }
     }
     if ledger.effects.iter().any(|e| {

@@ -2482,3 +2482,52 @@ fn readiness_green_packet_never_authorizes_a_stale_or_newly_blocked_merge() {
             .all(|e| e.receipt.is_none()));
     }
 }
+
+#[test]
+fn a_replacement_merge_of_a_sign_off_is_refused_on_a_comment_seen_before_the_next_poll() {
+    let (root, item, _) = parked_lgtm(true);
+    let store = Store::new(root.path().into());
+    let mut env = env(&store);
+    {
+        let mut server = env.wire.0.lock().unwrap();
+        server.observation.author_id = server.observation.account_id.clone();
+        server.observation.checks = Some("SUCCESS".into());
+        server.refuse_merge = Some("UNPROCESSABLE");
+    }
+    let observation = env.wire.0.lock().unwrap().observation.clone();
+    synchronize(&store, &item, Ok(observation), NOW + 20).unwrap();
+    packet::adopt(&store, &item).unwrap();
+    let merge = host::prepare_next_effect(&store, &item, NOW + 20)
+        .unwrap()
+        .unwrap();
+    host::execute_action(&mut env, &merge).unwrap();
+    {
+        let mut server = env.wire.0.lock().unwrap();
+        server.refuse_merge = None;
+        let account = server.observation.account_id.clone();
+        server
+            .observation
+            .comments
+            .push(crate::provider::TopComment {
+                id: "IC_hold".into(),
+                body: "Please hold, I have a concern.".into(),
+                author_id: Some(account),
+                author_login: Some("actor".into()),
+                created_at: "2026-10-01T00:00:00Z".into(),
+                updated_at: "2026-10-01T00:00:00Z".into(),
+            });
+    }
+    // No poll: the heartbeat has not bumped the state yet.
+    let observation = env.wire.0.lock().unwrap().observation.clone();
+    synchronize(&store, &item, Ok(observation.clone()), NOW + 90).unwrap();
+    assert!(host::prepare_next_effect(&store, &item, NOW + 90)
+        .unwrap()
+        .is_none());
+    let ledger = store.load_actions().unwrap();
+    let parked = ledger.finals.iter().find(|f| f.packet.is_some()).unwrap();
+    assert_eq!(
+        ready(&store, parked, &observation, Action::Merge),
+        Err(packet::REPLACEMENT_STALE.into())
+    );
+    assert_eq!(env.wire.0.lock().unwrap().writes.len(), 1);
+}
