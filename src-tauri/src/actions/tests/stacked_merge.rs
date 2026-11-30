@@ -1,5 +1,5 @@
 use super::*;
-use crate::provider::{MergeRequest, ProviderRefusal, Stack};
+use crate::provider::{ProviderRefusal, Stack};
 
 const UUID: &str = "0b5e7c1a-2f3d-4e6a-9b8c-7d1e2f3a4b5c";
 const PATH: &str = "/repos/example/repo/pulls/1/merge-async";
@@ -51,13 +51,13 @@ fn sync(store: &Store, item: &str, env: &Env<'_>, now: i64) {
     synchronize(store, item, Ok(current), now).unwrap();
 }
 
-/// One coordinator pass: read the PR, then the running merges' results.
+/// One coordinator pass: the running merges' results, then the PR.
 fn observe(store: &Store, item: &str, env: &Env<'_>, now: i64) {
-    let current = env.wire.0.lock().unwrap().observation.clone();
     let job = store.load_queue().unwrap().remove(0);
     let running = crate::actions::running_merges(store, &job).unwrap();
     let results = host::read_merge_results(&GithubClient::new(env.wire.clone()), &job, running);
     crate::actions::record_merge_results(store, results).unwrap();
+    let current = env.wire.0.lock().unwrap().observation.clone();
     host::record_observation(store, item, Ok(current), now).unwrap();
 }
 
@@ -156,24 +156,80 @@ fn a_stacked_merge_is_sent_async_pinned_and_its_running_result_is_followed() {
 }
 
 #[test]
-fn a_running_request_answers_409_and_is_adopted() {
+fn a_running_request_answers_409_and_is_followed_but_never_attributed() {
+    // Finished in-call, or on a later read: the PR read settles it, unattributed.
+    for later in [false, true] {
+        let (_root, store, item) = fixture(1, true, true);
+        let (mut env, merge) = approved(&store, &item, bottom());
+        {
+            let mut server = env.wire.0.lock().unwrap();
+            server.merge_async.push_back((409, answer("pending")));
+            if later {
+                server
+                    .merge_results
+                    .extend((0..4).map(|_| answer("pending")));
+            }
+            server.merge_results.push_back(answer("merged"));
+        }
+        host::execute_action(&mut env, &merge.unwrap()).unwrap();
+        let followed = merges(&store).remove(0);
+        assert_eq!(followed.state, EffectState::Uncertain, "later {later}");
+        if later {
+            let request = followed.merge_request.unwrap();
+            assert!(request.adopted && request.pending);
+            assert_eq!(request.uuid, UUID);
+        }
+        observe(&store, &item, &env, NOW + 90);
+        let settled = merges(&store).remove(0);
+        assert_eq!(settled.state, EffectState::ExternalMerge, "later {later}");
+        assert!(settled.receipt.is_none());
+        assert_eq!(writes(&env, PATH).len(), 1);
+    }
+}
+
+#[test]
+fn a_rate_limited_merge_request_is_reconciled_and_resent_not_ended() {
+    for (status, body) in [
+        (429, json!({"message":"Too many requests"})),
+        (403, json!({"message":"API rate limit exceeded for user."})),
+    ] {
+        let (_root, store, item) = fixture(1, true, true);
+        let (mut env, merge) = approved(&store, &item, bottom());
+        env.wire
+            .0
+            .lock()
+            .unwrap()
+            .merge_async
+            .push_back((status, body));
+        host::execute_action(&mut env, &merge.unwrap()).unwrap();
+        assert_eq!(merges(&store)[0].state, EffectState::Uncertain, "{status}");
+        observe(&store, &item, &env, NOW + 90);
+        assert_eq!(merges(&store)[0].not_merged, Some(NotMerged::Reconciled));
+        let retry = host::prepare_next_effect(&store, &item, NOW + 91).unwrap();
+        assert_eq!(retry.map(|e| e.action), Some(Action::Merge), "{status}");
+    }
+}
+
+#[test]
+fn a_forbidden_stacked_merge_of_a_workflow_change_waits_for_the_scope() {
     let (_root, store, item) = fixture(1, true, true);
     let (mut env, merge) = approved(&store, &item, bottom());
     {
         let mut server = env.wire.0.lock().unwrap();
-        server.merge_async.push_back((409, answer("pending")));
-        server.merge_results.push_back(answer("merged"));
+        server.merge_scopes = Some("repo");
+        server.files = vec![".github/workflows/ci.yml"];
+        server.merge_async.push_back((
+            403,
+            json!({"message":"refusing to allow an OAuth App to create or update workflow"}),
+        ));
     }
     host::execute_action(&mut env, &merge.unwrap()).unwrap();
-    let done = merges(&store).remove(0);
-    assert_eq!(done.state, EffectState::Confirmed);
+    let refused = merges(&store).remove(0);
     assert_eq!(
-        done.merge_request,
-        Some(MergeRequest {
-            uuid: UUID.into(),
-            pending: false
-        })
+        refused.awaiting_scope(),
+        Some(crate::provider::OAuthScope::Workflow)
     );
+    assert!(accounts_awaiting_scope(&store).unwrap().contains("22"));
 }
 
 #[test]
@@ -267,8 +323,10 @@ fn a_lost_async_request_reconciles_by_a_read_then_adopts_the_running_request() {
         .unwrap();
     env.now = NOW + 31;
     host::execute_action(&mut env, &retry).unwrap();
-    assert_eq!(merges(&store)[1].state, EffectState::Confirmed);
-    assert_eq!(merges(&store)[1].receipt.as_ref().unwrap().id, UUID);
+    // Possibly ours, possibly not: merged, never sent again, unattributed.
+    observe(&store, &item, &env, NOW + 40);
+    assert_eq!(merges(&store)[1].state, EffectState::ExternalMerge);
+    assert_eq!(writes(&env, PATH).len(), 2);
 }
 
 #[test]

@@ -1046,7 +1046,10 @@ impl MutationTransport for Wire {
             server.apply_async(&value);
             return Ok(Response {
                 status,
-                headers: BTreeMap::new(),
+                headers: server
+                    .merge_scopes
+                    .map(|scopes| BTreeMap::from([("x-oauth-scopes".into(), scopes.into())]))
+                    .unwrap_or_default(),
                 body: serde_json::to_vec(&value).unwrap(),
             });
         }

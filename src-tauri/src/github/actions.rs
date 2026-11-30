@@ -737,6 +737,9 @@ impl<T: MutationTransport + QueryTransport> GithubClient<T> {
                 Request::Put(body),
             )
             .map_err(WriteFailure::from)?;
+        // A 409 answers with a request someone may have sent before us (another
+        // person, or our own lost request): followed, never attributed.
+        let adopted = response.status == 409;
         let (uuid, mut result) = match response.status {
             // 409: a request for this PR is already running; adopt its UUID
             // only when it pins the same head.
@@ -769,7 +772,8 @@ impl<T: MutationTransport + QueryTransport> GithubClient<T> {
                     headers: response.headers.clone(),
                     body: response.body.clone(),
                 };
-                // A rate limit or an organization policy is not a refusal of the merge.
+                // A rate limit or an organization policy is not a refusal of the
+                // merge: a PR read reconciles it like a lost response, then resends.
                 if let Err(
                     error @ (ConnectionError::RateLimited
                     | ConnectionError::RateLimitedAfter(_)
@@ -777,19 +781,25 @@ impl<T: MutationTransport + QueryTransport> GithubClient<T> {
                     | ConnectionError::OrganizationPolicyDenied),
                 ) = parse_response(copy)
                 {
-                    return Err(certain(error.into()));
+                    return Err(WriteFailure {
+                        failure: error.into(),
+                        uncertain: true,
+                    });
                 }
-                return Err(async_refusal(
+                let mut refused = async_refusal(
                     match status {
                         403 => ProviderRefusal::Forbidden,
                         404 => ProviderRefusal::NotFound,
                         _ => ProviderRefusal::Unprocessable,
                     },
                     &message,
-                ));
+                );
+                let scopes = response.headers.get("x-oauth-scopes").map(String::as_str);
+                self.type_missing_workflow_scope(&mut refused, scopes, &observation.node_id);
+                return Err(refused);
             }
             status => {
-                let uncertain = !(400..500).contains(&status) || status == 408;
+                let uncertain = !(400..500).contains(&status) || status == 408 || status == 429;
                 return Err(WriteFailure {
                     failure: parse_response(response)
                         .err()
@@ -818,13 +828,24 @@ impl<T: MutationTransport + QueryTransport> GithubClient<T> {
             head: observation.head.clone(),
             action: Action::Merge,
             merge_commit,
-            merge_request: Some(MergeRequest { uuid, pending }),
+            merge_request: Some(MergeRequest {
+                uuid,
+                pending,
+                adopted,
+            }),
         };
         match (result, uuid) {
             (MergeResult::Failed { message }, _) => {
                 Err(async_refusal(ProviderRefusal::MergeFailed, &message))
             }
             (MergeResult::Pending, Some(uuid)) => Ok(receipt(None, uuid, true)),
+            // Finished, but not provably ours: the PR read settles it unattributed.
+            (_, _) if adopted => Err(WriteFailure {
+                failure: Failure::permanent(
+                    "GitHub finished a merge request this request did not start; reconciliation is required.",
+                ),
+                uncertain: true,
+            }),
             (MergeResult::Merged { commit }, Some(uuid)) => Ok(receipt(Some(commit), uuid, false)),
             (MergeResult::Enqueued, Some(uuid)) => Ok(receipt(None, uuid, false)),
             // Already merged or queued by someone else: attribution unknown, so

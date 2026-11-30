@@ -311,6 +311,10 @@ pub struct MergeRequest {
     pub uuid: String,
     #[serde(default)]
     pub pending: bool,
+    /// Taken over from GitHub's `409` (a request already running, possibly
+    /// someone else's): followed to its end, never attributed to this account.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub adopted: bool,
 }
 
 /// The result of an asynchronous merge request, read by its UUID.

@@ -829,6 +829,7 @@ pub fn reconcile(effect: &mut Effect, observation: &Observation) -> Result<(), S
         Action::Merge
             if effect.merge_pending()
                 && observation.state == "OPEN"
+                && !observation.in_merge_queue
                 && observation.head == effect.observation.head =>
         {
             effect.error = Some(MERGE_RUNNING.into());
@@ -937,24 +938,31 @@ pub(crate) const MERGE_RUNNING: &str =
 /// leaves it to a PR read ([`reconcile`]).
 pub fn apply_merge_result(effect: &mut Effect, result: crate::provider::MergeResult) {
     use crate::provider::{MergeRequest, MergeResult};
-    let Some(uuid) = effect
+    let Some((uuid, adopted)) = effect
         .merge_request
         .as_ref()
         .filter(|_| effect.merge_pending())
-        .map(|r| r.uuid.clone())
+        .map(|r| (r.uuid.clone(), r.adopted))
     else {
         return;
     };
+    let finished = || MergeRequest {
+        uuid: uuid.clone(),
+        pending: false,
+        adopted,
+    };
+    // A request this one did not start finishes unattributed: it stays followed
+    // until a PR read shows it merged or queued ([`reconcile`]).
+    if adopted && matches!(result, MergeResult::Merged { .. } | MergeResult::Enqueued) {
+        return;
+    }
     let receipt = |merge_commit| Receipt {
         id: uuid.clone(),
         actor_id: effect.observation.account_id.clone(),
         head: effect.observation.head.clone(),
         action: Action::Merge,
         merge_commit,
-        merge_request: Some(MergeRequest {
-            uuid: uuid.clone(),
-            pending: false,
-        }),
+        merge_request: Some(finished()),
     };
     match result {
         MergeResult::Pending => {}
@@ -970,10 +978,7 @@ pub fn apply_merge_result(effect: &mut Effect, result: crate::provider::MergeRes
             effect.state = EffectState::Queued;
         }
         MergeResult::Failed { message } => {
-            effect.merge_request = Some(MergeRequest {
-                uuid,
-                pending: false,
-            });
+            effect.merge_request = Some(finished());
             effect.state = EffectState::Rejected;
             effect.not_merged = Some(NotMerged::Refused {
                 refusal: crate::provider::ProviderRefusal::MergeFailed,
@@ -984,12 +989,7 @@ pub fn apply_merge_result(effect: &mut Effect, result: crate::provider::MergeRes
             effect.operation.next_attempt_at = None;
             effect.operation.failure = Some(monitoring::OperationFailure::Permanent);
         }
-        MergeResult::Unavailable => {
-            effect.merge_request = Some(MergeRequest {
-                uuid,
-                pending: false,
-            });
-        }
+        MergeResult::Unavailable => effect.merge_request = Some(finished()),
     }
 }
 

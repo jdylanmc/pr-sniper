@@ -618,9 +618,9 @@ impl Coordinator {
                     .get(&target.job.account_id)
                     .copied()
                     .unwrap_or(0);
-                let observed = observation(&app, &target.job);
-                // After the PR read: a merge it shows done is then attributed by its result.
+                // Results first: the PR read that follows is never older than them.
                 let results = merge_results(&app, &target.job)?;
+                let observed = observation(&app, &target.job);
                 let effect = {
                     let host = app.state::<Host>();
                     let generations = host
