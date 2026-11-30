@@ -60,13 +60,8 @@ fn complete(value: &Value) -> Result<&Vec<Value>, ConnectionError> {
 /// whose every error carries a refusal `type` was refused whole, so nothing was
 /// applied and the failure is certain, typed by that `type`. Anything else (an
 /// untyped or server error, a partial payload) may have applied: uncertain.
-///
-/// `scopes` is the response's `X-OAuth-Scopes`. GitHub refuses a write that
-/// creates or updates a workflow file as `FORBIDDEN` when the token lacks
-/// `workflow`; with the header proving that scope absent, the refusal is typed
-/// [`OAuthScope::Workflow`], so a reconnect (which requests it) is the remedy.
 /// GitHub's message is kept for humans only, never read.
-fn mutation_errors(value: &Value, field: &str, scopes: Option<&str>) -> Option<WriteFailure> {
+fn mutation_errors(value: &Value, field: &str) -> Option<WriteFailure> {
     let errors = value.get("errors").filter(|e| !e.is_null())?;
     let list = errors.as_array();
     if list.is_some_and(Vec::is_empty) {
@@ -81,35 +76,23 @@ fn mutation_errors(value: &Value, field: &str, scopes: Option<&str>) -> Option<W
     match refusals.filter(|_| payload_absent) {
         Some(refusals) => {
             let refusal = refusals[0];
-            let missing_scope = (refusal == ProviderRefusal::Forbidden
-                && scopes.is_some_and(|scopes| {
-                    !scopes.split(',').map(str::trim).any(|s| s == "workflow")
-                }))
-            .then_some(OAuthScope::Workflow);
-            let mut failure = Failure::permanent(match (refusal, missing_scope) {
-                (_, Some(OAuthScope::Workflow)) => {
-                    "GitHub refused the write without the workflow scope; nothing was applied."
-                }
-                (ProviderRefusal::Forbidden | ProviderRefusal::InsufficientScopes, None) => {
+            let mut failure = Failure::permanent(match refusal {
+                ProviderRefusal::Forbidden | ProviderRefusal::InsufficientScopes => {
                     "GitHub refused the write for this account; nothing was applied."
                 }
-                (ProviderRefusal::NotFound, None) => {
+                ProviderRefusal::NotFound => {
                     "GitHub could not find the pull request; nothing was applied."
                 }
-                (ProviderRefusal::Unprocessable, None) => {
+                ProviderRefusal::Unprocessable => {
                     "GitHub refused the exact-head write; nothing was applied."
                 }
             });
-            failure.kind = if missing_scope.is_some() {
-                crate::monitoring::OperationFailure::Credentials
-            } else if matches!(
+            if matches!(
                 refusal,
                 ProviderRefusal::Forbidden | ProviderRefusal::InsufficientScopes
             ) {
-                crate::monitoring::OperationFailure::Permission
-            } else {
-                failure.kind
-            };
+                failure.kind = crate::monitoring::OperationFailure::Permission;
+            }
             let message = list
                 .into_iter()
                 .flatten()
@@ -118,7 +101,7 @@ fn mutation_errors(value: &Value, field: &str, scopes: Option<&str>) -> Option<W
                 .join(" ");
             failure.refusal = Some(Box::new(WriteRefusal {
                 kind: refusal,
-                missing_scope,
+                missing_scope: None,
                 message: refusal_message(&message),
             }));
             Some(WriteFailure {
@@ -132,6 +115,65 @@ fn mutation_errors(value: &Value, field: &str, scopes: Option<&str>) -> Option<W
             ),
             uncertain: true,
         }),
+    }
+}
+
+/// Pages of a PR's changed files read to look for workflow files; past it the
+/// list is incomplete and proves nothing.
+const WORKFLOW_FILE_PAGES: usize = 30;
+
+impl<T: QueryTransport> GithubClient<T> {
+    /// Types a merge GitHub refused `FORBIDDEN` as [`OAuthScope::Workflow`] only
+    /// on typed evidence: the response's `X-OAuth-Scopes` lacks `workflow` and
+    /// the PR's complete changed-file list touches `.github/workflows/`, the
+    /// only writes GitHub refuses for that scope. Anything less (a failed or
+    /// incomplete read, no workflow file) leaves the counted permission refusal.
+    fn type_missing_workflow_scope(
+        &self,
+        failure: &mut WriteFailure,
+        scopes: Option<&str>,
+        node_id: &str,
+    ) {
+        let Some(refusal) = failure.failure.refusal.as_mut() else {
+            return;
+        };
+        let lacks_workflow =
+            scopes.is_some_and(|scopes| !scopes.split(',').map(str::trim).any(|s| s == "workflow"));
+        if refusal.kind != ProviderRefusal::Forbidden
+            || !lacks_workflow
+            || self.changes_workflow_files(node_id) != Some(true)
+        {
+            return;
+        }
+        refusal.missing_scope = Some(OAuthScope::Workflow);
+        failure.failure.kind = crate::monitoring::OperationFailure::Credentials;
+        failure.failure.message =
+            "GitHub refused the write without the workflow scope; nothing was applied.".into();
+    }
+
+    /// Whether the PR changes a workflow file; `None` when that is unproven.
+    fn changes_workflow_files(&self, node_id: &str) -> Option<bool> {
+        let query = "query($id:ID!,$cursor:String){node(id:$id){... on PullRequest{files(first:100,after:$cursor){pageInfo{hasNextPage endCursor} nodes{path}}}}}";
+        let mut cursor = Value::Null;
+        for _ in 0..WORKFLOW_FILE_PAGES {
+            let response = self
+                .transport
+                .query(query, json!({"id": node_id, "cursor": cursor}))
+                .ok()?;
+            let (value, _) = parse_response(response).ok()?;
+            let files = &value["data"]["node"]["files"];
+            let nodes = files["nodes"].as_array()?;
+            for node in nodes {
+                if node["path"].as_str()?.starts_with(".github/workflows/") {
+                    return Some(true);
+                }
+            }
+            match files["pageInfo"]["hasNextPage"].as_bool()? {
+                false => return Some(false),
+                true => cursor = files["pageInfo"]["endCursor"].clone(),
+            }
+        }
+        None
     }
 }
 
@@ -402,7 +444,7 @@ impl<T: Transport> GithubClient<T> {
     }
 }
 
-impl<T: MutationTransport> ReviewerOutcome for GithubClient<T> {
+impl<T: MutationTransport + QueryTransport> ReviewerOutcome for GithubClient<T> {
     fn approve_exact(
         &self,
         repo: &RemoteRepository,
@@ -496,8 +538,9 @@ impl<T: MutationTransport> ReviewerOutcome for GithubClient<T> {
             failure: e.into(),
             uncertain: true,
         })?;
-        let scopes = response.headers.get("x-oauth-scopes").map(String::as_str);
-        if let Some(failure) = mutation_errors(&value, "mergePullRequest", scopes) {
+        if let Some(mut failure) = mutation_errors(&value, "mergePullRequest") {
+            let scopes = response.headers.get("x-oauth-scopes").map(String::as_str);
+            self.type_missing_workflow_scope(&mut failure, scopes, &observation.node_id);
             return Err(failure);
         }
         let parsed = (|| {
@@ -527,7 +570,7 @@ impl<T: MutationTransport> ReviewerOutcome for GithubClient<T> {
     }
 }
 
-impl<T: MutationTransport> GithubClient<T> {
+impl<T: MutationTransport + QueryTransport> GithubClient<T> {
     /// Merge on a merge-queue base: enqueue the pinned head. The receipt is the
     /// queue entry; the merge itself is observed later (`EffectState::Queued`).
     fn enqueue_exact(
@@ -548,8 +591,9 @@ impl<T: MutationTransport> GithubClient<T> {
             failure: e.into(),
             uncertain: true,
         })?;
-        let scopes = response.headers.get("x-oauth-scopes").map(String::as_str);
-        if let Some(failure) = mutation_errors(&value, "enqueuePullRequest", scopes) {
+        if let Some(mut failure) = mutation_errors(&value, "enqueuePullRequest") {
+            let scopes = response.headers.get("x-oauth-scopes").map(String::as_str);
+            self.type_missing_workflow_scope(&mut failure, scopes, &observation.node_id);
             return Err(failure);
         }
         let parsed = (|| {

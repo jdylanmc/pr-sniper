@@ -347,6 +347,7 @@ fn a_workflow_scope_refusal_spends_no_attempt_and_waits_for_a_reconnect() {
         let mut server = env.wire.0.lock().unwrap();
         server.refuse_merge = Some("FORBIDDEN");
         server.merge_scopes = Some("repo");
+        server.files = vec!["src/lib.rs", ".github/workflows/ci.yml"];
     }
     host::execute_action(&mut env, &merge).unwrap();
     let refused = merges(&store).remove(0);
@@ -405,22 +406,35 @@ fn a_workflow_scope_refusal_spends_no_attempt_and_waits_for_a_reconnect() {
 }
 
 #[test]
-fn a_forbidden_merge_with_the_workflow_scope_is_a_counted_refusal() {
-    let (_root, store, item) = fixture(1, true, true);
-    let (mut env, merge) = approved(&store, &item);
-    {
-        let mut server = env.wire.0.lock().unwrap();
-        server.refuse_merge = Some("FORBIDDEN");
-        server.merge_scopes = Some("repo, workflow");
+fn a_forbidden_merge_without_workflow_evidence_is_a_counted_permission_refusal() {
+    // The token has `workflow`; or it lacks it but the PR touches no workflow file.
+    for (scopes, files) in [
+        ("repo, workflow", vec![".github/workflows/ci.yml"]),
+        ("repo", vec!["src/lib.rs", ".github/dependabot.yml"]),
+    ] {
+        let (_root, store, item) = fixture(1, true, true);
+        let (mut env, merge) = approved(&store, &item);
+        {
+            let mut server = env.wire.0.lock().unwrap();
+            server.refuse_merge = Some("FORBIDDEN");
+            server.merge_scopes = Some(scopes);
+            server.files = files;
+        }
+        host::execute_action(&mut env, &merge).unwrap();
+        let refused = merges(&store).remove(0);
+        assert_eq!(
+            refused.not_merged,
+            Some(NotMerged::Refused {
+                refusal: ProviderRefusal::Forbidden
+            })
+        );
+        assert_eq!(
+            refused.operation.failure,
+            Some(monitoring::OperationFailure::Permission)
+        );
+        assert_eq!(refused.refusal_message.as_deref(), Some(STATUS_CHECKS));
+        assert!(accounts_awaiting_scope(&store).unwrap().is_empty());
     }
-    host::execute_action(&mut env, &merge).unwrap();
-    assert_eq!(
-        merges(&store)[0].not_merged,
-        Some(NotMerged::Refused {
-            refusal: ProviderRefusal::Forbidden
-        })
-    );
-    assert!(accounts_awaiting_scope(&store).unwrap().is_empty());
 }
 
 #[test]

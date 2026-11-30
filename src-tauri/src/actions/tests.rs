@@ -891,6 +891,8 @@ struct Server {
     lose_merge: bool,
     /// `X-OAuth-Scopes` on a refused merge's response.
     merge_scopes: Option<&'static str>,
+    /// The PR's changed file paths.
+    files: Vec<&'static str>,
 }
 impl Transport for Wire {
     fn get(&self, path: &str) -> Result<Response, ConnectionError> {
@@ -924,6 +926,19 @@ impl QueryTransport for Wire {
         let server = self.0.lock().unwrap();
         if let Some(error) = server.unreadable {
             return Err(error);
+        }
+        if query.contains("files(first:100") {
+            let nodes: Vec<_> = server
+                .files
+                .iter()
+                .map(|path| json!({"path": path}))
+                .collect();
+            let value = json!({"data":{"node":{"files":{"pageInfo":{"hasNextPage":false,"endCursor":null},"nodes":nodes}}}});
+            return Ok(Response {
+                status: 200,
+                headers: BTreeMap::new(),
+                body: serde_json::to_vec(&value).unwrap(),
+            });
         }
         let o = &server.observation;
         let mut pull = json!({"id":o.node_id,"fullDatabaseId":9,"baseRefOid":o.base,"headRefOid":o.head,"isDraft":o.draft,"state":o.state,
@@ -1159,6 +1174,7 @@ fn env(store: &Store) -> Env<'_> {
             refuse_merge: None,
             lose_merge: false,
             merge_scopes: None,
+            files: Vec::new(),
         }))),
         now: NOW + 20,
         cancel_after_intent: false,
@@ -2101,6 +2117,7 @@ fn approval_already_given_on_the_head_is_never_posted_again() {
         refuse_merge: None,
         lose_merge: false,
         merge_scopes: None,
+        files: Vec::new(),
     })));
     let repo = RemoteRepository {
         id: "100".into(),
