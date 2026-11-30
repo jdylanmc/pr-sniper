@@ -388,6 +388,24 @@ export const queueItem = z
     // What failed and its likeliest fix; null unless the item failed.
     failed_operation: failedOperation.nullable(),
     remedy: remedy.nullable(),
+    // A failed approve/merge's provider refusal: typed `refusal` or missing
+    // OAuth `scope`, plus the provider's sanitized message (human text only).
+    refusal: z
+      .strictObject({
+        action: z.enum(["approve", "merge"]),
+        refusal: z
+          .enum([
+            "unprocessable",
+            "forbidden",
+            "not_found",
+            "insufficient_scopes",
+          ])
+          .optional(),
+        scope: z.enum(["workflow"]).optional(),
+        message: z.string(),
+      })
+      .nullable()
+      .optional(),
     dismiss_token: z.string().nullable(),
     // Why a settled stale item rests outside Needs attention; null otherwise.
     rest: z

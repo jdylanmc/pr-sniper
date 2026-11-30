@@ -276,6 +276,7 @@ fn an_uncertain_vote_reconciles_from_the_observed_reviewers_once() {
         receipt: None,
         dequeue: None,
         not_merged: None,
+        refusal_message: None,
     };
     assert!(effect.body.is_empty());
 

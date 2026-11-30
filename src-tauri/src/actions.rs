@@ -105,6 +105,14 @@ pub enum NotMerged {
     Refused {
         refusal: crate::provider::ProviderRefusal,
     },
+    /// The provider refused it because the acting token lacks `scope`. Spends no
+    /// attempt: it waits for a reconnect (which requests the scope), then the
+    /// merge is sent again through every gate.
+    MissingScope {
+        scope: crate::provider::OAuthScope,
+        #[serde(default)]
+        reconnected: bool,
+    },
     /// The response was lost; a later read shows the PR not merged at the pinned
     /// head (still open, closed, or moved to another head).
     Reconciled,
@@ -133,6 +141,10 @@ pub struct Effect {
     pub dequeue: Option<Dequeue>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub not_merged: Option<NotMerged>,
+    /// The provider's own refusal text, sanitized and bounded: for humans only,
+    /// never a decision input. Absent on refusals older builds recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refusal_message: Option<String>,
 }
 
 impl Effect {
@@ -174,6 +186,26 @@ impl Effect {
             && !self.cancelled
             && self.not_merged.is_some()
     }
+    /// A merge refused for a token scope, not yet followed by a reconnect.
+    pub fn awaiting_scope(&self) -> Option<crate::provider::OAuthScope> {
+        match self.not_merged {
+            Some(NotMerged::MissingScope {
+                scope,
+                reconnected: false,
+            }) if self.retryable_merge() => Some(scope),
+            _ => None,
+        }
+    }
+    /// Spends one of [`MAX_MERGE_ATTEMPTS`]. A scope refusal waits for a reconnect
+    /// instead; a refusal older builds kept without GitHub's text is sent once
+    /// more, so its reason is recorded.
+    fn counted_merge(&self) -> bool {
+        match self.not_merged {
+            Some(NotMerged::MissingScope { .. }) => false,
+            Some(NotMerged::Refused { .. }) => self.refusal_message.is_some(),
+            _ => true,
+        }
+    }
     fn retryable_dequeue(&self) -> bool {
         self.state == EffectState::Dequeued
             && !self.cancelled
@@ -199,8 +231,10 @@ pub(crate) fn action_taken(effects: &[Effect], item_id: &str, action: Action) ->
     for effect in earlier {
         if effect.retryable_dequeue() {
             dequeued += 1;
+        } else if effect.awaiting_scope().is_some() {
+            return true;
         } else if effect.retryable_merge() {
-            unmerged += 1;
+            unmerged += usize::from(effect.counted_merge());
         } else {
             return true;
         }
@@ -215,8 +249,84 @@ pub(crate) fn merge_attempts_exhausted(effects: &[Effect], item_id: &str) -> boo
         .iter()
         .rev()
         .find(|e| e.item_id == item_id && e.action == Action::Merge)
-        .is_some_and(Effect::retryable_merge)
+        .is_some_and(|e| e.retryable_merge() && e.awaiting_scope().is_none())
         && action_taken(effects, item_id, Action::Merge)
+}
+
+/// The scope `item_id`'s latest merge waits on: parked for a reconnect.
+pub(crate) fn merge_awaiting_scope(
+    effects: &[Effect],
+    item_id: &str,
+) -> Option<crate::provider::OAuthScope> {
+    effects
+        .iter()
+        .rev()
+        .find(|e| e.item_id == item_id && e.action == Action::Merge)
+        .and_then(Effect::awaiting_scope)
+}
+
+/// Accounts with a merge parked for a scope their token lacks: they show
+/// Reconnect required until reconnected.
+pub fn accounts_awaiting_scope(
+    store: &Store,
+) -> Result<std::collections::BTreeSet<String>, String> {
+    Ok(store
+        .load_actions()?
+        .effects
+        .iter()
+        .filter(|e| e.awaiting_scope().is_some())
+        .map(|e| e.observation.account_id.clone())
+        .collect())
+}
+
+/// The provider's refusal of an item's latest refused action, for humans and
+/// agents: typed `refusal`/`scope`, and GitHub's own sanitized `message`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RefusalView {
+    pub action: Action,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub refusal: Option<crate::provider::ProviderRefusal>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scope: Option<crate::provider::OAuthScope>,
+    pub message: String,
+}
+
+impl RefusalView {
+    fn of(effect: &Effect) -> Option<Self> {
+        let message = effect.refusal_message.clone()?;
+        let (refusal, scope) = match effect.not_merged {
+            Some(NotMerged::Refused { refusal }) => (Some(refusal), None),
+            Some(NotMerged::MissingScope { scope, .. }) => (None, Some(scope)),
+            _ => (None, None),
+        };
+        Some(Self {
+            action: effect.action,
+            refusal,
+            scope,
+            message,
+        })
+    }
+}
+
+/// A reconnect requested every scope again: merges `account_id` parked for a
+/// missing scope are sent again, through every gate. Returns whether any were.
+pub fn rearm_after_reconnect(store: &Store, account_id: &str) -> Result<bool, String> {
+    let mut ledger = store.load_actions()?;
+    let mut rearmed = false;
+    for effect in ledger
+        .effects
+        .iter_mut()
+        .filter(|e| e.observation.account_id == account_id && e.awaiting_scope().is_some())
+    {
+        if let Some(NotMerged::MissingScope { reconnected, .. }) = effect.not_merged.as_mut() {
+            *reconnected = true;
+            rearmed = true;
+        }
+    }
+    if rearmed {
+        store.save_actions(&ledger)?;
+    }
+    Ok(rearmed)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -543,7 +653,7 @@ pub fn prepare_effect(
             Some(_) => packet::approval_body(&id, &run.basis.repository.provider),
             None => format!("Automated primary final review by PR Sniper.\n\nThis is the acting account's automated vote, not personal review.\n\n<!-- pr-sniper:action:{id} -->\n\n{}", crate::exit_writes::SIGNATURE),
         },
-        state:EffectState::Prepared,error:None,receipt:None,dequeue:None,not_merged:None};
+        state:EffectState::Prepared,error:None,receipt:None,dequeue:None,not_merged:None,refusal_message:None};
     ledger.effects.push(effect.clone());
     store.save_actions(&ledger)?;
     Ok(effect)
@@ -807,11 +917,19 @@ pub fn finish_effect(
             effect.operation.next_attempt_at = None;
             effect.operation.failure = Some(error.failure.kind);
             effect.error = Some(error.failure.message);
-            if effect.action == Action::Merge && !error.uncertain {
-                effect.not_merged = error
-                    .failure
-                    .refusal
-                    .map(|refusal| NotMerged::Refused { refusal });
+            if let Some(refusal) = error.failure.refusal.filter(|_| !error.uncertain) {
+                effect.refusal_message = Some(refusal.message);
+                if effect.action == Action::Merge {
+                    effect.not_merged = Some(match refusal.missing_scope {
+                        Some(scope) => NotMerged::MissingScope {
+                            scope,
+                            reconnected: false,
+                        },
+                        None => NotMerged::Refused {
+                            refusal: refusal.kind,
+                        },
+                    });
+                }
             }
         }
     }
@@ -1224,6 +1342,23 @@ pub fn project(store: &Store, snapshot: &mut queue::Snapshot) -> Result<(), Stri
                 };
             }
         }
+        // A merge refused for a scope the token lacks waits for a reconnect, which
+        // re-arms it; no attempt is spent and no review re-runs.
+        if merge_awaiting_scope(&ledger.effects, &item.id).is_some()
+            && !matches!(item.state, State::Merged | State::Closed)
+        {
+            item.state = State::Failed;
+            item.failure_class = Some(monitoring::FailureClass::Credentials);
+            item.failure_cause = Some(queue::CAUSE_MISSING_SCOPE);
+            item.failed_operation = Some(queue::FailedOperation::ProviderAction);
+            item.remedy = Some(queue::Remedy::SignIn);
+            item.summary = State::Failed.summary();
+        }
+        if item.state == State::Failed
+            && item.failed_operation == Some(queue::FailedOperation::ProviderAction)
+        {
+            item.refusal = effects.iter().rev().find_map(RefusalView::of);
+        }
         if item.state != State::MachineSignedOff
             && matches!(
                 item.progress,
@@ -1327,6 +1462,7 @@ pub fn restore(store: &Store) -> Result<(), String> {
         resume_stopped_transport_observation(observed, now);
     }
     recover_unresolved_merges(&mut ledger, now);
+    reopen_unrecorded_refusals(store, &mut ledger)?;
     if ledger != before {
         store.save_actions(&ledger)?;
     }
@@ -1352,6 +1488,39 @@ fn recover_unresolved_merges(ledger: &mut Ledger, now: i64) {
         observed.failures = 0;
         observed.retry_at = Some(now);
     }
+}
+
+/// Older builds parked a PR GitHub refused to merge three times without keeping
+/// GitHub's reason. Those refusals spend no attempt now ([`Effect::counted_merge`]),
+/// so the final watches again and the next merge, through every gate, records
+/// the reason. Only while the reviewed state is unchanged: else a review follows.
+fn reopen_unrecorded_refusals(store: &Store, ledger: &mut Ledger) -> Result<(), String> {
+    let states = store.load_pr_states()?;
+    for index in 0..ledger.finals.len() {
+        let run = &ledger.finals[index];
+        let Some(approval) = run.packet.as_ref() else {
+            continue;
+        };
+        let own = || ledger.effects.iter().filter(|e| e.final_id == run.id);
+        let unrecorded = own().any(|e| {
+            matches!(e.not_merged, Some(NotMerged::Refused { .. })) && e.refusal_message.is_none()
+        });
+        if run.cancelled
+            || approval.settlement != Some(packet::Settlement::Refused)
+            || !unrecorded
+            || own().any(|e| e.refused(&run.basis.repository.provider))
+            || action_taken(&ledger.effects, &run.basis.item_id, Action::Merge)
+            || states.state_seq(&crate::retention::Binding::job(&run.basis.job))
+                != approval.state_seq
+        {
+            continue;
+        }
+        if let Some(approval) = ledger.finals[index].packet.as_mut() {
+            approval.settled = false;
+            approval.settlement = None;
+        }
+    }
+    Ok(())
 }
 
 /// Older builds stopped observing after three connectivity failures, leaving

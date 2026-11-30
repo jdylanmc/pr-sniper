@@ -1,5 +1,7 @@
 use super::*;
-use crate::provider::ProviderRefusal;
+use crate::provider::{OAuthScope, ProviderRefusal};
+
+const STATUS_CHECKS: &str = "2 of 2 required status checks are expected.";
 
 /// Approve an approve-and-merge final and prepare its first merge.
 fn approved<'a>(store: &'a Store, item: &str) -> (Env<'a>, Effect) {
@@ -59,6 +61,7 @@ fn a_typed_graphql_merge_refusal_is_certain_and_retried_through_the_gates() {
             refusal: ProviderRefusal::Unprocessable
         })
     );
+    assert_eq!(refused.refusal_message.as_deref(), Some(STATUS_CHECKS));
     assert!(!refused.needs_reconciliation());
     // Not a lost response: the PR is never parked on reconciliation.
     let item_state = &queue::snapshot(&store, vec![]).unwrap().items[0];
@@ -117,6 +120,9 @@ fn a_provider_that_keeps_refusing_parks_after_the_attempt_bound() {
         parked.failed_operation,
         Some(queue::FailedOperation::ProviderAction)
     );
+    let refusal = parked.refusal.as_ref().unwrap();
+    assert_eq!(refusal.refusal, Some(ProviderRefusal::Unprocessable));
+    assert_eq!(refusal.message, STATUS_CHECKS);
 }
 
 #[test]
@@ -315,6 +321,7 @@ fn dequeues_and_refusals_share_the_bound_and_then_park_as_refused() {
         refused.not_merged = Some(NotMerged::Refused {
             refusal: ProviderRefusal::Unprocessable,
         });
+        refused.refusal_message = Some(STATUS_CHECKS.into());
         ledger.effects.push(refused);
     }
     store.save_actions(&ledger).unwrap();
@@ -330,4 +337,163 @@ fn dequeues_and_refusals_share_the_bound_and_then_park_as_refused() {
     let approval = final_review.packet.unwrap();
     assert!(approval.settled);
     assert_eq!(approval.settlement, Some(packet::Settlement::Refused));
+}
+
+#[test]
+fn a_workflow_scope_refusal_spends_no_attempt_and_waits_for_a_reconnect() {
+    let (_root, store, item) = fixture(1, true, true);
+    let (mut env, merge) = approved(&store, &item);
+    {
+        let mut server = env.wire.0.lock().unwrap();
+        server.refuse_merge = Some("FORBIDDEN");
+        server.merge_scopes = Some("repo");
+    }
+    host::execute_action(&mut env, &merge).unwrap();
+    let refused = merges(&store).remove(0);
+    assert_eq!(
+        refused.not_merged,
+        Some(NotMerged::MissingScope {
+            scope: OAuthScope::Workflow,
+            reconnected: false
+        })
+    );
+    assert_eq!(refused.refusal_message.as_deref(), Some(STATUS_CHECKS));
+    // Parked, not retried, not exhausted, not re-reviewed: no attempt is spent.
+    for tick in 0..5 {
+        let now = NOW + 90 + tick * 60;
+        sync(&store, &item, &env, now);
+        assert!(host::prepare_next_effect(&store, &item, now)
+            .unwrap()
+            .is_none());
+        let current = env.wire.0.lock().unwrap().observation.clone();
+        packet::settle(&store, &item, &current, now).unwrap();
+    }
+    assert_eq!(merge_writes(&env), 1);
+    let ledger = store.load_actions().unwrap();
+    assert!(!merge_attempts_exhausted(&ledger.effects, &item));
+    assert!(!ledger.finals[0].packet.as_ref().unwrap().settled);
+    let parked = &queue::snapshot(&store, vec![]).unwrap().items[0];
+    assert_eq!(parked.state, State::Failed);
+    assert_eq!(
+        parked.failure_class,
+        Some(monitoring::FailureClass::Credentials)
+    );
+    assert_eq!(parked.failure_cause, Some(queue::CAUSE_MISSING_SCOPE));
+    assert_eq!(parked.remedy, Some(queue::Remedy::SignIn));
+    assert_eq!(
+        parked.refusal.as_ref().unwrap().scope,
+        Some(OAuthScope::Workflow)
+    );
+    let account = refused.observation.account_id.clone();
+    assert!(accounts_awaiting_scope(&store).unwrap().contains(&account));
+    // Another account's reconnect re-arms nothing.
+    assert!(!rearm_after_reconnect(&store, "someone-else").unwrap());
+    // The reconnect requested `workflow`: the merge goes out again through the gates.
+    assert!(rearm_after_reconnect(&store, &account).unwrap());
+    assert!(accounts_awaiting_scope(&store).unwrap().is_empty());
+    env.wire.0.lock().unwrap().refuse_merge = None;
+    let now = NOW + 500;
+    sync(&store, &item, &env, now);
+    let retry = host::prepare_next_effect(&store, &item, now)
+        .unwrap()
+        .unwrap();
+    assert_eq!(retry.action, Action::Merge);
+    env.now = now;
+    host::execute_action(&mut env, &retry).unwrap();
+    assert_eq!(merges(&store)[1].state, EffectState::Confirmed);
+    assert_eq!(merge_writes(&env), 2);
+}
+
+#[test]
+fn a_forbidden_merge_with_the_workflow_scope_is_a_counted_refusal() {
+    let (_root, store, item) = fixture(1, true, true);
+    let (mut env, merge) = approved(&store, &item);
+    {
+        let mut server = env.wire.0.lock().unwrap();
+        server.refuse_merge = Some("FORBIDDEN");
+        server.merge_scopes = Some("repo, workflow");
+    }
+    host::execute_action(&mut env, &merge).unwrap();
+    assert_eq!(
+        merges(&store)[0].not_merged,
+        Some(NotMerged::Refused {
+            refusal: ProviderRefusal::Forbidden
+        })
+    );
+    assert!(accounts_awaiting_scope(&store).unwrap().is_empty());
+}
+
+#[test]
+fn startup_reopens_a_merge_parked_on_refusals_whose_reason_was_never_kept() {
+    let (_root, store, item) = fixture(1, true, true);
+    let (mut env, merge) = approved(&store, &item);
+    env.wire.0.lock().unwrap().refuse_merge = Some("UNPROCESSABLE");
+    let mut now = NOW + 23;
+    let mut next = Some(merge);
+    while let Some(merge) = next {
+        env.now = now;
+        host::execute_action(&mut env, &merge).unwrap();
+        now += 70;
+        sync(&store, &item, &env, now);
+        next = host::prepare_next_effect(&store, &item, now).unwrap();
+    }
+    let current = env.wire.0.lock().unwrap().observation.clone();
+    packet::settle(&store, &item, &current, now).unwrap();
+    // What older builds kept: the refusals, without GitHub's reason.
+    let mut ledger = store.load_actions().unwrap();
+    for effect in &mut ledger.effects {
+        effect.refusal_message = None;
+    }
+    store.save_actions(&ledger).unwrap();
+    assert!(ledger.finals[0].packet.as_ref().unwrap().settled);
+    restore(&store).unwrap();
+    assert!(
+        !store.load_actions().unwrap().finals[0]
+            .packet
+            .as_ref()
+            .unwrap()
+            .settled
+    );
+    // The next merge records GitHub's reason; it then counts toward the bound.
+    let retry = host::prepare_next_effect(&store, &item, now + 1)
+        .unwrap()
+        .unwrap();
+    env.now = now + 1;
+    host::execute_action(&mut env, &retry).unwrap();
+    let last = merges(&store).pop().unwrap();
+    assert_eq!(last.refusal_message.as_deref(), Some(STATUS_CHECKS));
+    // Recorded refusals count: the bound applies again, then it parks for good.
+    now += 1;
+    loop {
+        now += 70;
+        sync(&store, &item, &env, now);
+        let Some(merge) = host::prepare_next_effect(&store, &item, now).unwrap() else {
+            break;
+        };
+        env.now = now;
+        host::execute_action(&mut env, &merge).unwrap();
+    }
+    assert_eq!(merge_writes(&env), 2 * MAX_MERGE_ATTEMPTS);
+    packet::settle(&store, &item, &current, now + 1).unwrap();
+    restore(&store).unwrap();
+    let approval = store
+        .load_actions()
+        .unwrap()
+        .finals
+        .remove(0)
+        .packet
+        .unwrap();
+    assert_eq!(approval.settlement, Some(packet::Settlement::Refused));
+}
+
+#[test]
+fn a_refusal_message_is_flattened_and_bounded() {
+    use crate::provider::{refusal_message, REFUSAL_MESSAGE_CHARS};
+    assert_eq!(
+        refusal_message(" Base\n\tbranch\u{7}was  modified. "),
+        "Base branch was modified."
+    );
+    let long = refusal_message(&"é".repeat(2 * REFUSAL_MESSAGE_CHARS));
+    assert_eq!(long.chars().count(), REFUSAL_MESSAGE_CHARS);
+    assert!(long.ends_with('\u{2026}'));
 }

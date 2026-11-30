@@ -4,6 +4,7 @@ use super::{
     threads::QueryTransport,
     ConnectionError,
 };
+use crate::provider::{refusal_message, OAuthScope, WriteRefusal};
 pub use crate::provider::{
     Action, HumanThread, MergeMethod, Observation, OutcomeReceipt as Receipt, ProviderRefusal,
     ProviderReview, BEHIND_BASE,
@@ -59,7 +60,13 @@ fn complete(value: &Value) -> Result<&Vec<Value>, ConnectionError> {
 /// whose every error carries a refusal `type` was refused whole, so nothing was
 /// applied and the failure is certain, typed by that `type`. Anything else (an
 /// untyped or server error, a partial payload) may have applied: uncertain.
-fn mutation_errors(value: &Value, field: &str) -> Option<WriteFailure> {
+///
+/// `scopes` is the response's `X-OAuth-Scopes`. GitHub refuses a write that
+/// creates or updates a workflow file as `FORBIDDEN` when the token lacks
+/// `workflow`; with the header proving that scope absent, the refusal is typed
+/// [`OAuthScope::Workflow`], so a reconnect (which requests it) is the remedy.
+/// GitHub's message is kept for humans only, never read.
+fn mutation_errors(value: &Value, field: &str, scopes: Option<&str>) -> Option<WriteFailure> {
     let errors = value.get("errors").filter(|e| !e.is_null())?;
     let list = errors.as_array();
     if list.is_some_and(Vec::is_empty) {
@@ -74,24 +81,46 @@ fn mutation_errors(value: &Value, field: &str) -> Option<WriteFailure> {
     match refusals.filter(|_| payload_absent) {
         Some(refusals) => {
             let refusal = refusals[0];
-            let mut failure = Failure::permanent(match refusal {
-                ProviderRefusal::Forbidden | ProviderRefusal::InsufficientScopes => {
+            let missing_scope = (refusal == ProviderRefusal::Forbidden
+                && scopes.is_some_and(|scopes| {
+                    !scopes.split(',').map(str::trim).any(|s| s == "workflow")
+                }))
+            .then_some(OAuthScope::Workflow);
+            let mut failure = Failure::permanent(match (refusal, missing_scope) {
+                (_, Some(OAuthScope::Workflow)) => {
+                    "GitHub refused the write without the workflow scope; nothing was applied."
+                }
+                (ProviderRefusal::Forbidden | ProviderRefusal::InsufficientScopes, None) => {
                     "GitHub refused the write for this account; nothing was applied."
                 }
-                ProviderRefusal::NotFound => {
+                (ProviderRefusal::NotFound, None) => {
                     "GitHub could not find the pull request; nothing was applied."
                 }
-                ProviderRefusal::Unprocessable => {
+                (ProviderRefusal::Unprocessable, None) => {
                     "GitHub refused the exact-head write; nothing was applied."
                 }
             });
-            if matches!(
+            failure.kind = if missing_scope.is_some() {
+                crate::monitoring::OperationFailure::Credentials
+            } else if matches!(
                 refusal,
                 ProviderRefusal::Forbidden | ProviderRefusal::InsufficientScopes
             ) {
-                failure.kind = crate::monitoring::OperationFailure::Permission;
-            }
-            failure.refusal = Some(refusal);
+                crate::monitoring::OperationFailure::Permission
+            } else {
+                failure.kind
+            };
+            let message = list
+                .into_iter()
+                .flatten()
+                .filter_map(|e| e["message"].as_str())
+                .collect::<Vec<_>>()
+                .join(" ");
+            failure.refusal = Some(Box::new(WriteRefusal {
+                kind: refusal,
+                missing_scope,
+                message: refusal_message(&message),
+            }));
             Some(WriteFailure {
                 failure,
                 uncertain: false,
@@ -463,11 +492,12 @@ impl<T: MutationTransport> ReviewerOutcome for GithubClient<T> {
         let response=self.transport.send_mutation("/graphql",Request::Post(json!({"query":query,"variables":{"input":{
             "pullRequestId":observation.node_id,"expectedHeadOid":observation.head,"mergeMethod":method,"clientMutationId":request_id
         }}}))).map_err(WriteFailure::from)?;
-        let (value, _) = parse_response(response).map_err(|e| WriteFailure {
+        let (value, response) = parse_response(response).map_err(|e| WriteFailure {
             failure: e.into(),
             uncertain: true,
         })?;
-        if let Some(failure) = mutation_errors(&value, "mergePullRequest") {
+        let scopes = response.headers.get("x-oauth-scopes").map(String::as_str);
+        if let Some(failure) = mutation_errors(&value, "mergePullRequest", scopes) {
             return Err(failure);
         }
         let parsed = (|| {
@@ -514,11 +544,12 @@ impl<T: MutationTransport> GithubClient<T> {
                     "pullRequestId":observation.node_id,"expectedHeadOid":observation.head,"clientMutationId":request_id
                 }}})),
             ).map_err(WriteFailure::from)?;
-        let (value, _) = parse_response(response).map_err(|e| WriteFailure {
+        let (value, response) = parse_response(response).map_err(|e| WriteFailure {
             failure: e.into(),
             uncertain: true,
         })?;
-        if let Some(failure) = mutation_errors(&value, "enqueuePullRequest") {
+        let scopes = response.headers.get("x-oauth-scopes").map(String::as_str);
+        if let Some(failure) = mutation_errors(&value, "enqueuePullRequest", scopes) {
             return Err(failure);
         }
         let parsed = (|| {

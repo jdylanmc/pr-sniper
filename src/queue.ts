@@ -104,6 +104,15 @@ export interface QueueItem {
   // What failed and its likeliest fix (typed; failed items only).
   failed_operation?: FailedOperation | null;
   remedy?: "sign_in" | "change_model" | "reconcile" | "retry" | null;
+  // A failed approve/merge's refusal: typed kind or missing OAuth scope, and
+  // the provider's sanitized message.
+  refusal?: {
+    action: "approve" | "merge";
+    refusal?:
+      "unprocessable" | "forbidden" | "not_found" | "insufficient_scopes";
+    scope?: "workflow";
+    message: string;
+  } | null;
   // The primary waits for this teammate's report.
   blocked_by?: {
     teammate: { assignment_id: string; agent_name: string };
@@ -115,6 +124,7 @@ export interface QueueItem {
     | "tossed"
     | "exit_failed"
     | "incomplete_files"
+    | "missing_scope"
     | null;
   // `incomplete_files`: the reported count and the strategies tried.
   incomplete_files?: {

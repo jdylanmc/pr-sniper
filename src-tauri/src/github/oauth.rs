@@ -63,6 +63,18 @@ pub enum OAuthPurpose {
     Copilot,
 }
 
+impl OAuthPurpose {
+    /// OAuth scopes the device grant requests. Repository accounts merge PRs;
+    /// GitHub refuses a merge that creates or updates a workflow file unless the
+    /// token also has `workflow`.
+    pub fn scopes(self) -> &'static [&'static str] {
+        match self {
+            Self::Repository => &["repo", "workflow"],
+            Self::Copilot => &["read:user"],
+        }
+    }
+}
+
 pub fn request_device_authorization_for_with<C, F>(
     http_client: &C,
     open_browser: F,
@@ -94,13 +106,7 @@ where
     let response: DeviceAuthorizationResponse<EmptyExtraDeviceAuthorizationFields> =
         device_oauth_client()?
             .exchange_device_code()
-            .add_scope(Scope::new(
-                match purpose {
-                    OAuthPurpose::Repository => "repo",
-                    OAuthPurpose::Copilot => "read:user",
-                }
-                .into(),
-            ))
+            .add_scopes(purpose.scopes().iter().map(|s| Scope::new((*s).into())))
             .add_scope(Scope::new("offline_access".into()))
             .request(&diagnostic_http)
             .map_err(map_token_error)?;
@@ -635,6 +641,34 @@ mod diagnostic_tests {
             assert!(diagnostic.contains(expected));
             assert!(!diagnostic.contains("secret-detail"));
             assert!(!diagnostic.contains("secret-content-type"));
+        }
+    }
+
+    #[test]
+    fn repository_sign_in_requests_the_workflow_scope_merges_need() {
+        for (purpose, expected) in [
+            (OAuthPurpose::Repository, "repo workflow offline_access"),
+            (OAuthPurpose::Copilot, "read:user offline_access"),
+        ] {
+            let body = std::cell::RefCell::new(String::new());
+            let http = |request: oauth2::HttpRequest| {
+                *body.borrow_mut() = String::from_utf8(request.body().clone()).unwrap();
+                Ok::<_, std::io::Error>(
+                    oauth2::http::Response::builder()
+                        .status(200)
+                        .header("content-type", "application/json")
+                        .body(
+                            br#"{"device_code":"d","user_code":"WXYZ-1234","verification_uri":"https://github.com/login/device","expires_in":900,"interval":5}"#
+                                .to_vec(),
+                        )
+                        .unwrap(),
+                )
+            };
+            request_device_authorization_for_with(&http, |_| Ok(()), purpose).unwrap();
+            let scope = url::form_urlencoded::parse(body.borrow().as_bytes())
+                .find(|(key, _)| key == "scope")
+                .map(|(_, value)| value.into_owned());
+            assert_eq!(scope.as_deref(), Some(expected));
         }
     }
 }

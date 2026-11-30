@@ -967,7 +967,7 @@ pub struct Failure {
     pub model: Option<ModelFault>,
     /// The provider refused a sent write whole (nothing applied): typed from its
     /// response, never from text. Set only on a certain write failure.
-    pub refusal: Option<crate::provider::ProviderRefusal>,
+    pub refusal: Option<Box<crate::provider::WriteRefusal>>,
 }
 
 /// How a model refused a call while its account stayed verified.

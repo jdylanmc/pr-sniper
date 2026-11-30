@@ -218,6 +218,25 @@ struct GithubAuthView {
     flow: GithubFlowView,
 }
 
+impl GithubAuthView {
+    /// A connected account whose merge GitHub refused for a scope its token
+    /// lacks shows Reconnect required; reads keep working meanwhile.
+    fn warn_missing_scope(&mut self, accounts: &std::collections::BTreeSet<String>) {
+        for account in &mut self.accounts {
+            if let GithubAccountView::Connected {
+                account_id,
+                warning: warning @ None,
+                ..
+            } = account
+            {
+                if accounts.contains(account_id.as_str()) {
+                    *warning = Some(GithubAuthFailure::MissingScope);
+                }
+            }
+        }
+    }
+}
+
 impl GithubAuth {
     fn new() -> Self {
         Self {
@@ -4464,15 +4483,24 @@ fn diagnostics(host: State<'_, Host>) -> Result<Vec<Diagnostic>, String> {
 
 #[tauri::command]
 fn github_auth_state(host: State<'_, Host>) -> Result<GithubAuthView, String> {
+    // Read before the auth locks: storage is never locked inside them.
+    let awaiting_scope = host
+        .store
+        .lock()
+        .map_err(|_| "Storage is unavailable.".to_string())
+        .and_then(|store| actions::accounts_awaiting_scope(&store))
+        .unwrap_or_default();
     let generations = host
         .github_generations
         .lock()
         .map_err(|_| "GitHub account coordination is unavailable.")?;
-    Ok(host
+    let mut view = host
         .github_auth
         .lock()
         .map_err(|_| "GitHub connection state is unavailable.")?
-        .repository_view(&generations))
+        .repository_view(&generations);
+    view.warn_missing_scope(&awaiting_scope);
+    Ok(view)
 }
 
 #[tauri::command]
@@ -4656,6 +4684,15 @@ fn confirm_github_account(
         // now, even when its record never left the connected state.
         if let Ok(mut monitor) = host.monitor.lock() {
             monitor.credentials_renewed(&account_id);
+        }
+        // The new grant requested every scope: merges parked for one go again.
+        if let Err(error) = host
+            .store
+            .lock()
+            .map_err(|_| "Storage is unavailable.".to_string())
+            .and_then(|store| actions::rearm_after_reconnect(&store, &account_id))
+        {
+            eprintln!("Parked merges could not be re-armed after reconnect: {error}");
         }
         let resumed = host
             .store
@@ -7180,6 +7217,23 @@ mod github_auth_tests {
             auth.accounts.get("101"),
             Some(GithubAccountState::Connected(identity)) if identity.login == "existing"
         ));
+    }
+
+    #[test]
+    fn an_account_awaiting_a_scope_stays_connected_and_shows_reconnect_required() {
+        let mut auth = GithubAuth::new();
+        for (id, login) in [("101", "first"), ("202", "second")] {
+            auth.accounts.insert(
+                id.into(),
+                GithubAccountState::Connected(identity(id, login)),
+            );
+        }
+        let mut view = auth.repository_view(&BTreeMap::new());
+        view.warn_missing_scope(&["101".to_string()].into());
+        let view = serde_json::to_value(view).unwrap();
+        assert_eq!(view["accounts"][0]["state"], "connected");
+        assert_eq!(view["accounts"][0]["warning"], "missing_scope");
+        assert!(view["accounts"][1].get("warning").is_none());
     }
 
     #[test]

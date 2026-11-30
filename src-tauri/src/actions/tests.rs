@@ -889,6 +889,8 @@ struct Server {
     refuse_merge: Option<&'static str>,
     /// The next merge's response is lost before GitHub applies it.
     lose_merge: bool,
+    /// `X-OAuth-Scopes` on a refused merge's response.
+    merge_scopes: Option<&'static str>,
 }
 impl Transport for Wire {
     fn get(&self, path: &str) -> Result<Response, ConnectionError> {
@@ -992,7 +994,10 @@ impl MutationTransport for Wire {
                     "path":["mergePullRequest"],"message":"2 of 2 required status checks are expected."}]});
                 return Ok(Response {
                     status: 200,
-                    headers: BTreeMap::new(),
+                    headers: server
+                        .merge_scopes
+                        .map(|scopes| BTreeMap::from([("x-oauth-scopes".into(), scopes.into())]))
+                        .unwrap_or_default(),
                     body: serde_json::to_vec(&refused).unwrap(),
                 });
             }
@@ -1153,6 +1158,7 @@ fn env(store: &Store) -> Env<'_> {
             reject: false,
             refuse_merge: None,
             lose_merge: false,
+            merge_scopes: None,
         }))),
         now: NOW + 20,
         cancel_after_intent: false,
@@ -2094,6 +2100,7 @@ fn approval_already_given_on_the_head_is_never_posted_again() {
         unreadable: None,
         refuse_merge: None,
         lose_merge: false,
+        merge_scopes: None,
     })));
     let repo = RemoteRepository {
         id: "100".into(),

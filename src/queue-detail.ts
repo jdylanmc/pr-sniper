@@ -230,7 +230,8 @@ export function failureCause(item: QueueItem, snapshot: MonitoringSnapshot) {
   )
     return "action_unresolved";
   if (item.failure_cause)
-    return item.failure_class === "credentials"
+    return item.failure_class === "credentials" &&
+      item.failure_cause !== "missing_scope"
       ? "signed_out"
       : item.failure_cause;
   if (item.failed_model) return `model_${item.failed_model.refusal}`;
@@ -580,6 +581,7 @@ function renderFailureFacts(
   const code =
     item.failed_model?.refusal ??
     item.failed_teammate?.cause ??
+    (item.refusal ? (item.refusal.refusal ?? cause) : undefined) ??
     operation?.failure ??
     cause;
   const klass = classLabels[item.failure_class ?? "other"];
@@ -632,6 +634,7 @@ function renderFailureFacts(
       rows.push(["HTTP", String(item.failed_model.status)]);
   }
   if (item.failed_duck) rows.push(["Rubber duck", item.failed_duck]);
+  if (item.refusal?.scope) rows.push(["Scope", item.refusal.scope]);
   rows.push(["Revision", item.job.head_sha.slice(0, 7)]);
   rows.push(["Account", item.job.account_login]);
   const list = document.createElement("dl");
@@ -646,7 +649,11 @@ function renderFailureFacts(
     list.append(term, description);
   }
   block.append(list);
-  const detail = review?.run?.error ?? publication?.error ?? health?.last_error;
+  const detail =
+    review?.run?.error ??
+    publication?.error ??
+    (item.refusal?.message || undefined) ??
+    health?.last_error;
   if (detail) {
     const line = document.createElement("code");
     line.className = "queue-error";
