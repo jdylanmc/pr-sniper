@@ -1588,6 +1588,7 @@ fn native_enum_ids_match_the_mcp_contract() {
         Progress::Merging,
         Progress::MergePendingBehindBase,
         Progress::MergePendingConflicts,
+        Progress::MergePendingStack,
         Progress::Publishing,
     ];
     // Exhaustive: a new variant fails to compile until listed above.
@@ -1597,6 +1598,7 @@ fn native_enum_ids_match_the_mcp_contract() {
             | Progress::Merging
             | Progress::MergePendingBehindBase
             | Progress::MergePendingConflicts
+            | Progress::MergePendingStack
             | Progress::Publishing => {}
         }
     }
@@ -1621,10 +1623,14 @@ fn native_enum_ids_match_the_mcp_contract() {
         }
         assert_eq!(serde_json::to_value(d).unwrap(), d.id());
     }
-    let blocks = [MergeBlock::BehindBase, MergeBlock::Conflicts];
+    let blocks = [
+        MergeBlock::BehindBase,
+        MergeBlock::Conflicts,
+        MergeBlock::Stack,
+    ];
     for b in blocks {
         match b {
-            MergeBlock::BehindBase | MergeBlock::Conflicts => {}
+            MergeBlock::BehindBase | MergeBlock::Conflicts | MergeBlock::Stack => {}
         }
     }
     use crate::queue::hold::Hold;
@@ -1634,6 +1640,7 @@ fn native_enum_ids_match_the_mcp_contract() {
         Hold::ChangesRequested,
         Hold::CiFailed,
         Hold::BehindBase,
+        Hold::Stack,
     ];
     for h in holds {
         match h {
@@ -1641,7 +1648,8 @@ fn native_enum_ids_match_the_mcp_contract() {
             | Hold::Conflicts
             | Hold::ChangesRequested
             | Hold::CiFailed
-            | Hold::BehindBase => {}
+            | Hold::BehindBase
+            | Hold::Stack => {}
         }
     }
     use crate::{monitoring::FailureClass, review::ModelRefusal};
@@ -1714,7 +1722,7 @@ fn native_enum_ids_match_the_mcp_contract() {
             "hold": holds,
             "disposition": dispositions.iter().map(|d| d.id()).chain(["carried_forward"])
                 .collect::<Vec<_>>(),
-            "merge_pending": MergePending { reason: MergeBlock::Conflicts, ci_not_run: true },
+            "merge_pending": MergePending { reason: MergeBlock::Conflicts, ci_not_run: true, downstack: None },
             "model_refusal": refusals,
             "failed_operation": operations,
             "remedy": remedies,

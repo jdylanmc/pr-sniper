@@ -94,6 +94,21 @@ Repository switch **Revision sign-off comments** (`sign_off_comments`, default o
   - Queue switched on or off after an unsent merge intent: nothing is sent (`The base's merge queue requirement changed…`); the next pass re-pins that intent to the current route and re-runs every gate.
   - Lost enqueue response: reconcile finds the pinned head queued → `queued` without receipt; its merge is then `external_merge` (attribution unknown).
 
+- Stacked PRs (GitHub stack, read from `stack`/`stackEntry`) merge bottom-up through `PUT …/pulls/{n}/merge-async` ([ADR 0031](adr/0031-stacked-merges-bottom-up-async.md)); unstacked PRs keep the GraphQL route.
+
+  | Rule                    | Behavior                                                                                                                                                                    |
+  | ----------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+  | Request                 | `sha` = reviewed head, `merge_method` (direct), `merge_action: default` (honors a merge queue), `bypass_rules: false`.                                                      |
+  | Stack below             | Any open PR below: no request (GitHub would merge it too). Merge waits, hold `stack` (`Waiting for stack · #N`), no attempt spent, sign-off stands (own PR too).            |
+  | `202`/`pending`         | UUID kept on the effect (`merge_request`). Read in-call ~10s, then each action observation at heartbeat pace, uncounted, until the retry window ends; then **Reconcile**.   |
+  | `409`                   | Adopts the running request's UUID.                                                                                                                                          |
+  | `merged`                | `confirmed`, receipt = UUID + merge commit.                                                                                                                                 |
+  | `enqueued`              | `queued`; merge queue rules follow it.                                                                                                                                      |
+  | `failed`                | Refused `merge_failed`, `refusal_message` = GitHub's text; counted.                                                                                                         |
+  | `400`/`422`/`403`/`404` | Refused `unprocessable`/`forbidden`/`not_found` with GitHub's message; counted. Rate limits are waits, not refusals.                                                        |
+  | Lost response           | Uncertain → PR read: unmerged at the pinned head → `reconciled`, re-sent → `409` adopts the running request. Expired UUID (24 h): PR read decides.                          |
+  | Older refusals          | GraphQL `UNPROCESSABLE` of a PR a read shows stacked → `stack_requires_async`: no attempt spent, parked final reopens (same reviewed state). Unknown membership: read once. |
+
 - Provider limits (`src-tauri/src/github/actions.rs`): fail closed beyond 100 threads, 100 comments per thread, or 100 check contexts. No direct-merge fallback for hooks, unavailable merge rules, merge queue or missing green CI.
 - Reconcile: up to 3 counted automatic observations in the original window, then **Reconcile original action** (one more read); later reads are not counted. A merge proven after a lost response is terminal with no PR Sniper attribution. Rejected, stale or cancelled actions are never replaced automatically, except a merge proven unmerged (below).
 - Merge outcome (`not_merged`). GraphQL `mergePullRequest`/`enqueuePullRequest` with a null payload and every `errors[].type` in `UNPROCESSABLE`, `FORBIDDEN`, `NOT_FOUND`, `INSUFFICIENT_SCOPES`: refused whole, certain, typed `refused`. Untyped or other errors: uncertain. Any read of the same PR (any iteration) showing the pinned head not merged settles an uncertain merge as `reconciled`. Either is re-sent through every gate (GitHub merges only the pinned head: no duplicate), at most `MAX_MERGE_ATTEMPTS` (3, enqueues included) per revision, then parks in Needs attention. Startup re-reads merges older builds left unresolved.

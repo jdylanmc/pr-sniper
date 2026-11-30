@@ -26,6 +26,8 @@ pub enum ProviderRefusal {
     Forbidden,
     NotFound,
     InsufficientScopes,
+    /// GitHub's asynchronous merge of the pinned head ended `failed`.
+    MergeFailed,
 }
 
 impl ProviderRefusal {
@@ -76,6 +78,40 @@ pub fn refusal_message(text: &str) -> String {
     let mut cut: String = flat.chars().take(REFUSAL_MESSAGE_CHARS - 1).collect();
     cut.push('\u{2026}');
     cut
+}
+
+/// GitHub stack membership of a PR as read. A stacked PR merges only through
+/// GitHub's asynchronous merge, which also merges every open downstack PR.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "membership", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Stack {
+    /// Not read: an observation older builds recorded.
+    #[default]
+    Unknown,
+    Unstacked,
+    /// `downstack`: the open PRs below this one, bottom first.
+    Member {
+        position: u32,
+        downstack: Vec<u64>,
+    },
+}
+
+impl Stack {
+    pub fn stacked(&self) -> bool {
+        matches!(self, Self::Member { .. })
+    }
+    /// The nearest open PR below this one: merging now would merge it too.
+    pub fn waiting_on(&self) -> Option<u64> {
+        match self {
+            Self::Member { downstack, .. } => downstack.last().copied(),
+            _ => None,
+        }
+    }
+}
+
+/// Merge blocker while an open PR sits below this one in its stack.
+pub fn stack_blocker(below: u64) -> String {
+    format!("Waiting for stack \u{b7} #{below}: the stack merges bottom-up; merging now would also merge every open PR below.")
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -146,6 +182,8 @@ pub struct Observation {
     /// PR Sniper casts it is the assignment's Include self ([`crate::exits::gates`]).
     #[serde(default)]
     pub author_may_approve: bool,
+    #[serde(default)]
+    pub stack: Stack,
 }
 
 /// Merge blocker when branch protection needs an up-to-date branch.
@@ -245,7 +283,7 @@ impl Observation {
             {
                 Some("Provider-required reviews are not satisfied.".into())
             }
-            Action::Merge => None,
+            Action::Merge => self.stack.waiting_on().map(stack_blocker),
         }
     }
 }
@@ -259,6 +297,37 @@ pub struct OutcomeReceipt {
     pub head: String,
     pub action: Action,
     pub merge_commit: Option<String>,
+    /// GitHub's asynchronous merge request this receipt answers: still running
+    /// (`pending`), merged (`merge_commit`) or enqueued (neither).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merge_request: Option<MergeRequest>,
+}
+
+/// A GitHub asynchronous merge request (`merge-async`): the UUID its result is
+/// read by, and whether it was still running when last read.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MergeRequest {
+    pub uuid: String,
+    #[serde(default)]
+    pub pending: bool,
+}
+
+/// The result of an asynchronous merge request, read by its UUID.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MergeResult {
+    Pending,
+    Merged {
+        commit: String,
+    },
+    /// Added to the base's merge queue; the merge itself is observed later.
+    Enqueued,
+    /// Finished unmerged; GitHub's text, sanitized, for humans only.
+    Failed {
+        message: String,
+    },
+    /// Expired (kept 24 hours) or unknown: only a PR read can settle it.
+    Unavailable,
 }
 
 // PR state for the heartbeat diff. `PrSnapshot` is the raw read.

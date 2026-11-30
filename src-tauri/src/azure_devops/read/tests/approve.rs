@@ -214,7 +214,9 @@ fn approve_and_merge_is_never_offered_and_completion_is_refused() {
     let session = session(&wire, &runtime);
     pull(&wire, &[]);
     let observation = session.action_observation(&repository(), 7).unwrap();
-    let refused = session.merge_exact(&observation, "request").unwrap_err();
+    let refused = session
+        .merge_exact(&repository(), 7, &observation, "request")
+        .unwrap_err();
     assert!(!refused.uncertain);
     assert_eq!(refused.failure.message, UNSUPPORTED);
     assert!(writes(&wire).is_empty());
@@ -277,6 +279,7 @@ fn an_uncertain_vote_reconciles_from_the_observed_reviewers_once() {
         dequeue: None,
         not_merged: None,
         refusal_message: None,
+        merge_request: None,
     };
     assert!(effect.body.is_empty());
 

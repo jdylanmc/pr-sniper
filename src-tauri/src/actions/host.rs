@@ -82,8 +82,55 @@ pub trait ActionEnvironment {
 pub(crate) const MERGE_ROUTE_CHANGED: &str =
     "The base's merge queue requirement changed before the request; nothing was sent.";
 
+/// The frozen merge route (direct, enqueue, or asynchronous for a stacked PR)
+/// no longer matches the base or the PR.
 fn route_changed(effect: &Effect, current: &Observation) -> bool {
-    effect.action == Action::Merge && current.merge_queue != effect.observation.merge_queue
+    effect.action == Action::Merge
+        && (current.merge_queue != effect.observation.merge_queue
+            || current.stack.stacked() != effect.observation.stack.stacked())
+}
+
+/// Read the result of each running asynchronous merge on `job`'s PR. A failed
+/// read leaves it running; the next observation reads it again.
+pub(crate) fn read_merge_results(
+    client: &dyn crate::provider::ReviewerOutcome,
+    job: &QueueJob,
+    running: Vec<(String, String)>,
+) -> Vec<(String, crate::provider::MergeResult)> {
+    let repository = RemoteRepository {
+        id: job.repository_id.clone(),
+        name: job.repository_name.clone(),
+    };
+    running
+        .into_iter()
+        .filter_map(|(id, uuid)| {
+            client
+                .merge_result(&repository, job.number, &uuid)
+                .ok()
+                .map(|result| (id, result))
+        })
+        .collect()
+}
+
+fn merge_results(
+    app: &tauri::AppHandle,
+    job: &QueueJob,
+) -> Result<Vec<(String, crate::provider::MergeResult)>, String> {
+    let host = app.state::<Host>();
+    let running = {
+        let store = host
+            .store
+            .lock()
+            .map_err(|_| "Action storage unavailable.")?;
+        crate::actions::running_merges(&store, job)?
+    };
+    if running.is_empty() {
+        return Ok(Vec::new());
+    }
+    let Ok((_, client)) = crate::provider_session(&host, &job.account_id) else {
+        return Ok(Vec::new());
+    };
+    Ok(read_merge_results(&*client, job, running))
 }
 
 pub fn execute_action(env: &mut impl ActionEnvironment, effect: &Effect) -> Result<(), Failure> {
@@ -295,7 +342,15 @@ impl ActionEnvironment for Native {
                 &effect.observation.head,
                 &effect.body,
             ),
-            Action::Merge => client.merge_exact(&effect.observation, &effect.id),
+            Action::Merge => client.merge_exact(
+                &RemoteRepository {
+                    id: job.repository_id,
+                    name: job.repository_name,
+                },
+                job.number,
+                &effect.observation,
+                &effect.id,
+            ),
         }
     }
     fn finish(
@@ -392,9 +447,9 @@ pub(crate) fn prepare_next_effect(
         // Nothing was sent yet: follow a merge queue switched on or off since
         // preparation. Every other gate re-runs on the fresh read before sending.
         if route_changed(&ledger.effects[index], observation) {
-            let route = observation.merge_queue;
             let mut ledger = ledger.clone();
-            ledger.effects[index].observation.merge_queue = route;
+            ledger.effects[index].observation.merge_queue = observation.merge_queue;
+            ledger.effects[index].observation.stack = observation.stack.clone();
             store.save_actions(&ledger)?;
             return Ok(Some(ledger.effects[index].clone()));
         }
@@ -443,6 +498,8 @@ pub(crate) fn record_observation(
                 .is_ok_and(|o| crate::actions::same_pull_request(e, o)))
             && e.needs_reconciliation()
             && e.automatic(now)
+            // A running asynchronous merge is bounded by its retry window instead.
+            && !e.merge_pending()
     }) {
         effect.reconcile_attempts = effect.reconcile_attempts.saturating_add(1);
         effect.reconcile_requested = false;
@@ -485,6 +542,8 @@ pub(crate) fn next_target(store: &Store, now: i64) -> Result<Option<queue::Item>
                                     || same_scope(e, &item.job)
                                         && e.needs_reconciliation()
                                         && e.automatic(now)
+                                        // A running merge is read once per heartbeat.
+                                        && !e.merge_pending()
                             })
                     }
                 })
@@ -559,6 +618,8 @@ impl Coordinator {
                     .copied()
                     .unwrap_or(0);
                 let observed = observation(&app, &target.job);
+                // After the PR read: a merge it shows done is then attributed by its result.
+                let results = merge_results(&app, &target.job)?;
                 let effect = {
                     let host = app.state::<Host>();
                     let generations = host
@@ -577,6 +638,7 @@ impl Coordinator {
                         .store
                         .lock()
                         .map_err(|_| "Action storage unavailable.")?;
+                    crate::actions::record_merge_results(&store, results)?;
                     record_observation(&store, &target.id, observed, now_seconds()?)?;
                     packet::adopt(&store, &target.id)?;
                     prepare_next_effect(&store, &target.id, now_seconds()?)?

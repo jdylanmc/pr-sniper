@@ -571,6 +571,28 @@ fn lgtm_approves_past_author_only_merge_blockers_and_its_merge_waits() {
 }
 
 #[test]
+fn an_open_pr_below_in_its_stack_holds_only_the_merge_also_of_an_own_pr() {
+    let mut upper = observation();
+    upper.stack = crate::provider::Stack::Member {
+        position: 2,
+        downstack: vec![7],
+    };
+    for own in [false, true] {
+        let mut input = base();
+        input.facts = Facts::from_observation(&upper);
+        input.facts.author_is_acting = own;
+        input.grants.include_self = true;
+        assert_eq!(input.facts.merge_pending, Some(MergeBlock::Stack));
+        assert_eq!(input.facts.merge_blocker_if_mergeable, None);
+        // The stack merges bottom-up by itself: the sign-off stands, the merge waits.
+        assert_eq!(lgtm_denial(&input), None, "own {own}");
+        assert!(merge_denial(&input)
+            .unwrap()
+            .starts_with("Waiting for stack \u{b7} #7"));
+    }
+}
+
+#[test]
 fn merge_primary_behind_base_or_conflicting_waits_for_ci_alone_blocking_its_sign_off() {
     let wait = ExitCall::Wait {
         reason: WaitReason::Ci,

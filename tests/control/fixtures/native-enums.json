@@ -40,11 +40,13 @@
     "conflicts",
     "changes_requested",
     "ci_failed",
-    "behind_base"
+    "behind_base",
+    "stack"
   ],
   "merge_block": [
     "behind_base",
-    "conflicts"
+    "conflicts",
+    "stack"
   ],
   "merge_pending": {
     "ci_not_run": true,
@@ -60,6 +62,7 @@
     "merging",
     "merge_pending_behind_base",
     "merge_pending_conflicts",
+    "merge_pending_stack",
     "publishing"
   ],
   "remedy": [

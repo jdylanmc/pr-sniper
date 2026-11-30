@@ -452,6 +452,7 @@ fn merged_snapshot(count: usize) -> queue::Snapshot {
                 queue::Item {
                     rest: None,
                     hold: None,
+                    hold_on: None,
                     decision_behind_stale: false,
                     incomplete_files: None,
                     skipped: Vec::new(),
@@ -1050,6 +1051,7 @@ fn only_operator_attention_maps_to_alerts_and_routine_author_waits_do_not() {
             items: vec![queue::Item {
                 rest: None,
                 hold: None,
+                hold_on: None,
                 decision_behind_stale: false,
                 incomplete_files: None,
                 skipped: Vec::new(),

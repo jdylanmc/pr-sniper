@@ -429,7 +429,10 @@ export function renderQueueStatus(
       textContent: failed
         ? failureLabel(cause, item)
         : (progress?.[0] ??
-          (item.hold ? holdLabels[item.hold] : stateLabels[item.state])),
+          (item.hold
+            ? holdLabels[item.hold] +
+              (item.hold_on ? ` \u00b7 #${item.hold_on}` : "")
+            : stateLabels[item.state])),
     }),
   );
   const actions = document.createElement("div");

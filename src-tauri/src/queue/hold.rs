@@ -19,6 +19,9 @@ pub enum Hold {
     CiFailed,
     /// The base requires an up-to-date branch and the head is behind it.
     BehindBase,
+    /// An open PR below it in its GitHub stack is unmerged (`Item.hold_on`).
+    /// The stack merges bottom-up: it clears without the author.
+    Stack,
 }
 
 /// The first fact that keeps an open PR from merging, if any.
@@ -46,15 +49,23 @@ pub fn of(snapshot: &NormalizedSnapshot) -> Option<Hold> {
 /// with nothing pending stays Approved.
 pub(super) fn project(snapshot: &mut Snapshot) {
     for item in &mut snapshot.items {
+        let below = item.hold_on.take();
         let merge_pending = matches!(
             item.progress,
-            Some(Progress::MergePendingBehindBase | Progress::MergePendingConflicts)
+            Some(
+                Progress::MergePendingBehindBase
+                    | Progress::MergePendingConflicts
+                    | Progress::MergePendingStack
+            )
         );
+        // An own PR has no approval to wait on: only a merge in flight wins.
+        let stack_eligible = below.is_some() && item.progress != Some(Progress::Merging);
         let eligible = match item.state {
             State::MachineSignedOff => {
-                !matches!(item.progress, Some(Progress::Approving | Progress::Merging))
+                stack_eligible
+                    || !matches!(item.progress, Some(Progress::Approving | Progress::Merging))
             }
-            State::Approved => merge_pending,
+            State::Approved => merge_pending || stack_eligible,
             _ => false,
         };
         if !eligible {
@@ -66,6 +77,7 @@ pub(super) fn project(snapshot: &mut Snapshot) {
             .and_then(|record| record.snapshot.as_ref())
             .filter(|read| read.head == item.job.head_sha)
             .and_then(of)
+            .or(below.map(|_| Hold::Stack))
         else {
             continue;
         };
@@ -73,5 +85,6 @@ pub(super) fn project(snapshot: &mut Snapshot) {
         item.summary = SUMMARY;
         item.progress = None;
         item.hold = Some(hold);
+        item.hold_on = below.filter(|_| hold == Hold::Stack);
     }
 }

@@ -93,7 +93,7 @@
 - `inspect` returns bounded counts and control state. `accounts` carries safe
   identities/generations; `resources` pages configuration; `queue` pages operation
   identities, saved retry times, each item's exit, progress and typed
-  `merge_pending` (approved; merge waits on `behind_base`/`conflicts`), each
+  `merge_pending` (approved; merge waits on `behind_base`/`conflicts`/`stack`), each
   review's exit and denied exits with reasons, finding dispositions
   (`author_wont_fix`, `no_longer_applies`, `signed_off`, `carried_forward`) and
   typed Rubber Duck failure reasons; `detail` streams one item's evidence,

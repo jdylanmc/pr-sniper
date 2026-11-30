@@ -84,6 +84,8 @@ pub enum Progress {
     /// Approved; the merge waits for the author to update the branch.
     MergePendingBehindBase,
     MergePendingConflicts,
+    /// Approved (or an own PR signed off); the merge waits for the PRs below in its stack.
+    MergePendingStack,
     Publishing,
 }
 
@@ -150,6 +152,9 @@ pub struct Item {
     /// Why a signed-off PR waits for its author instead of being Ready.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hold: Option<hold::Hold>,
+    /// [`hold::Hold::Stack`]: the nearest open PR below in the stack.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hold_on: Option<u64>,
     /// A human decision (failure, question, confirmation) hidden behind a
     /// stale state; such an item never rests.
     #[serde(skip)]
@@ -1278,6 +1283,7 @@ fn project(settings: &Settings, snapshot: &Snapshot) -> Vec<Item> {
         items.push(Item {
             rest: None,
             hold: None,
+            hold_on: None,
             decision_behind_stale,
             dismiss_token: None,
             dismissed: false,

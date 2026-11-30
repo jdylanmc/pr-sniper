@@ -318,7 +318,7 @@ Queue group of PRs where the Agents reviewed the latest head, have nothing to ad
 _Avoid_: Agent lane
 
 **Ready hold**:
-A signed-off PR (or approval with merge pending) whose latest heartbeat read of the same head is not mergeable: **Waiting for PR author** with typed `hold` (`draft`, `conflicts`, `changes_requested`, `ci_failed`, `behind_base`), never Ready. GitHub and Azure DevOps facts alike. Projection only: no review, comment, write or notification; never Needs attention. Merge state is not a finding. Cleared on the same head, it returns to Ready (no second Ready notice); leaving draft or new requested changes queue the normal pass; a new head is a new Iteration. See [ADR 0030](docs/adr/0030-ready-follows-merge-facts.md).
+A signed-off PR (or approval with merge pending) whose latest heartbeat read of the same head is not mergeable: **Waiting for PR author** with typed `hold` (`draft`, `conflicts`, `changes_requested`, `ci_failed`, `behind_base`), never Ready. With merge authority, an open PR below it in its GitHub stack holds it as `stack` (`hold_on`: that PR; **Waiting for stack · #N**) from the action read: the stack merges bottom-up ([ADR 0031](docs/adr/0031-stacked-merges-bottom-up-async.md)). GitHub and Azure DevOps facts alike. Projection only: no review, comment, write or notification; never Needs attention. Merge state is not a finding. Cleared on the same head, it returns to Ready (no second Ready notice); leaving draft or new requested changes queue the normal pass; a new head is a new Iteration. See [ADR 0030](docs/adr/0030-ready-follows-merge-facts.md).
 _Avoid_: Stale, rest, finding
 
 **Handoff**:

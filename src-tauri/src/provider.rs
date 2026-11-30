@@ -12,10 +12,11 @@ mod threads;
 mod types;
 pub use capability::*;
 pub use readiness::{
-    refusal_message, Action, HumanThread, JobLog, MergeMethod, NormalizedComment,
-    NormalizedSnapshot, OAuthScope, Observation, OutcomeReceipt, OwnWrites, PrSnapshot,
-    ProviderRefusal, ProviderReview, QuietThread, SnapshotCheck, SnapshotComment, SnapshotReview,
-    SnapshotThread, StateMarks, WriteRefusal, BEHIND_BASE, REFUSAL_MESSAGE_CHARS,
+    refusal_message, stack_blocker, Action, HumanThread, JobLog, MergeMethod, MergeRequest,
+    MergeResult, NormalizedComment, NormalizedSnapshot, OAuthScope, Observation, OutcomeReceipt,
+    OwnWrites, PrSnapshot, ProviderRefusal, ProviderReview, QuietThread, SnapshotCheck,
+    SnapshotComment, SnapshotReview, SnapshotThread, Stack, StateMarks, WriteRefusal, BEHIND_BASE,
+    REFUSAL_MESSAGE_CHARS,
 };
 pub use threads::{Comment, Ownership, PrLevelThread, Provenance, Thread, TopComment};
 pub use types::*;
@@ -333,9 +334,20 @@ pub trait ReviewerOutcome {
     ) -> Result<OutcomeReceipt, WriteFailure>;
     fn merge_exact(
         &self,
+        repository: &RemoteRepository,
+        number: u64,
         observation: &Observation,
         request_id: &str,
     ) -> Result<OutcomeReceipt, WriteFailure>;
+    /// The result of an asynchronous merge request ([`MergeRequest`]).
+    fn merge_result(
+        &self,
+        _repository: &RemoteRepository,
+        _number: u64,
+        _uuid: &str,
+    ) -> Result<MergeResult, ConnectionError> {
+        Ok(MergeResult::Unavailable)
+    }
 }
 
 /// Merge readiness and check status of pull requests.

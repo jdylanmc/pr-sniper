@@ -14,6 +14,7 @@ export type Progress =
   | "merging"
   | "merge_pending_behind_base"
   | "merge_pending_conflicts"
+  | "merge_pending_stack"
   | "publishing";
 
 const paths = {
@@ -43,13 +44,20 @@ export const waitLabels = {
 };
 // Why a signed-off PR is out of Ready (`Item.hold`): not mergeable right now.
 export type Hold =
-  "draft" | "conflicts" | "changes_requested" | "ci_failed" | "behind_base";
+  | "draft"
+  | "conflicts"
+  | "changes_requested"
+  | "ci_failed"
+  | "behind_base"
+  | "stack";
 export const holdLabels: Record<Hold, string> = {
   draft: "Waiting for author \u00b7 draft",
   conflicts: "Waiting for author \u00b7 conflicts",
   changes_requested: "Waiting for author \u00b7 changes requested",
   ci_failed: "Waiting for author \u00b7 CI failed",
   behind_base: "Waiting for author \u00b7 behind base",
+  // The PRs below it in its GitHub stack merge first (`Item.hold_on`).
+  stack: "Waiting for stack",
 };
 // Running row states: external waits, and held PRs as `held_<hold>`.
 export const waitingStates: Record<string, string> = {
@@ -72,6 +80,7 @@ export const progressPresentation: Record<Progress, [string, string]> = {
     "Approved \u2014 merge pending (conflicts)",
     paths.merge,
   ],
+  merge_pending_stack: ["Approved \u2014 merge pending (stack)", paths.merge],
   publishing: ["Publishing", paths.comment],
 };
 

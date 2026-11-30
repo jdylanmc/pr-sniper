@@ -313,15 +313,17 @@ export const progress = z.enum([
   "merging",
   "merge_pending_behind_base",
   "merge_pending_conflicts",
+  "merge_pending_stack",
   "publishing",
 ]);
-export const mergeBlock = z.enum(["behind_base", "conflicts"]);
+export const mergeBlock = z.enum(["behind_base", "conflicts", "stack"]);
 export const hold = z.enum([
   "draft",
   "conflicts",
   "changes_requested",
   "ci_failed",
   "behind_base",
+  "stack",
 ]);
 export const disposition = z.enum([
   "still_applies",
@@ -399,6 +401,7 @@ export const queueItem = z
             "forbidden",
             "not_found",
             "insufficient_scopes",
+            "merge_failed",
           ])
           .optional(),
         scope: z.enum(["workflow"]).optional(),
@@ -422,11 +425,17 @@ export const queueItem = z
       .nullable(),
     // Why a signed-off PR waits for its author instead of Ready; null otherwise.
     hold: nullableOptional(hold),
+    // `hold: stack`: the nearest open PR below in its GitHub stack.
+    hold_on: nullableOptional(z.number().int()),
     resume_at: z.number().nullable(),
     exit: exitName.nullable(),
     progress: progress.nullable(),
     merge_pending: z
-      .strictObject({ reason: mergeBlock, ci_not_run: z.boolean() })
+      .strictObject({
+        reason: mergeBlock,
+        ci_not_run: z.boolean(),
+        downstack: z.number().int().optional(),
+      })
       .nullable(),
     review_count: z.number().int(),
     reviews: z.array(
