@@ -781,6 +781,73 @@ test("unknown effects expose original reconciliation rather than another approve
   ).toHaveLength(1);
 });
 
+test("a merge refused for a missing scope parks for reconnect with GitHub's reason", async ({
+  page,
+  store,
+}) => {
+  const fixture = await actionFixture(store);
+  const final = fixture.actions.finals[0];
+  final.execution.result = fixture.review.result;
+  final.execution.operation.state = "completed";
+  const reason =
+    "refusing to allow an OAuth App to create or update workflow `.github/workflows/ci.yml` without `workflow` scope";
+  fixture.actions.effects = [
+    {
+      cancelled: false,
+      reconcile_attempts: 0,
+      reconcile_requested: false,
+      id: "scope-merge",
+      final_id: final.id,
+      item_id: "action-iteration",
+      action: "merge",
+      operation: {
+        ...fixture.review.operation,
+        id: "scope-op",
+        operation_type: "github_merge",
+        state: "manual_retry",
+        failure: "credentials",
+        attempted_mutation: "Merge",
+      },
+      observation: fixture.observation,
+      body: "",
+      state: "rejected",
+      error:
+        "GitHub refused the write without the workflow scope; nothing was applied.",
+      receipt: null,
+      not_merged: { cause: "missing_scope", scope: "workflow" },
+      refusal_message: reason,
+    },
+  ];
+  fixture.state.actions = fixture.actions;
+  await store("seed_queue_state", fixture.state);
+  const item = (await store("monitoring_snapshot")).items[0];
+  expect(item.state).toBe("failed");
+  expect(item.failure_cause).toBe("missing_scope");
+  expect(item.remedy).toBe("sign_in");
+  expect(item.refusal).toEqual({
+    action: "merge",
+    scope: "workflow",
+    message: reason,
+  });
+  await store("panel_navigate", {
+    route: {
+      tab: "queue",
+      detail: { type: "item", item_id: "action-iteration" },
+    },
+  });
+  await page.goto("/");
+  const status = page.locator("[data-queue-status]");
+  await expect(status.locator(".queue-status-label")).toHaveText(
+    "Reconnect required",
+  );
+  await expect(status.getByRole("button", { name: "Fix" })).toBeVisible();
+  const facts = status.locator(".queue-facts");
+  await expect(kv(facts, "Cause")).toHaveText("Credentials / missing_scope");
+  await expect(kv(facts, "Scope")).toHaveText("workflow");
+  await expect(kv(facts, "Next retry")).toHaveText("On reconnect");
+  await expect(page.locator("[data-queue-error]")).toHaveText(reason);
+});
+
 test("publication off shows local-only evidence while an existing pending batch retains recovery", async ({
   page,
   store,
