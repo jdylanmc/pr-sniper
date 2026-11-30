@@ -498,10 +498,11 @@ pub(crate) fn record_observation(
                 .is_ok_and(|o| crate::actions::same_pull_request(e, o)))
             && e.needs_reconciliation()
             && e.automatic(now)
-            // A running asynchronous merge is bounded by its retry window instead.
-            && !e.merge_pending()
     }) {
-        effect.reconcile_attempts = effect.reconcile_attempts.saturating_add(1);
+        // A running asynchronous merge is bounded by its retry window instead.
+        if !effect.merge_pending() {
+            effect.reconcile_attempts = effect.reconcile_attempts.saturating_add(1);
+        }
         effect.reconcile_requested = false;
         reconciling = true;
     }

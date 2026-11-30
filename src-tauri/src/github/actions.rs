@@ -738,10 +738,18 @@ impl<T: MutationTransport + QueryTransport> GithubClient<T> {
             )
             .map_err(WriteFailure::from)?;
         let (uuid, mut result) = match response.status {
-            // 409: a request for this PR is already running; adopt its UUID.
+            // 409: a request for this PR is already running; adopt its UUID
+            // only when it pins the same head.
             200 | 202 | 409 => serde_json::from_slice::<Value>(&response.body)
                 .map_err(|_| ConnectionError::InvalidResponse)
-                .and_then(|value| merge_answer(&value))
+                .and_then(
+                    |value| match value["details"]["expected_head_sha"].as_str() {
+                        Some(head) if head != observation.head => {
+                            Err(ConnectionError::RevisionChanged)
+                        }
+                        _ => merge_answer(&value),
+                    },
+                )
                 .map_err(|e| WriteFailure {
                     failure: e.into(),
                     uncertain: true,

@@ -1782,8 +1782,11 @@ fn stack_unread(item: &queue::Item, ledger: &Ledger) -> bool {
             .observations
             .iter()
             .find(|o| o.item_id == item.id)
-            .and_then(|o| o.observation.as_ref())
-            .is_some_and(|o| o.stack == crate::provider::Stack::Unknown)
+            .is_none_or(|o| {
+                o.observation
+                    .as_ref()
+                    .is_none_or(|o| o.stack == crate::provider::Stack::Unknown)
+            })
 }
 
 fn observation_retry_blocker(

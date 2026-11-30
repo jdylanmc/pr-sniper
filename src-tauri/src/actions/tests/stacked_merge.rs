@@ -128,6 +128,16 @@ fn a_stacked_merge_is_sent_async_pinned_and_its_running_result_is_followed() {
     assert!(still.merge_pending());
     assert_eq!(still.reconcile_attempts, 0);
     assert!(host::next_target(&store, NOW + 91).unwrap().is_none());
+    // An explicit reconcile is one read, never a standing request.
+    request_reconciliation(&store, &still.id, NOW + 95).unwrap();
+    env.wire
+        .0
+        .lock()
+        .unwrap()
+        .merge_results
+        .push_back(answer("pending"));
+    observe(&store, &item, &env, NOW + 96);
+    assert!(!merges(&store)[0].reconcile_requested);
     // GitHub finishes: the result attributes the merge to this request.
     merged(&env);
     env.wire
