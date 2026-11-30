@@ -930,10 +930,10 @@ impl ReadTools {
                     .collect();
                 files.sort_unstable();
                 let mut matches = Vec::new();
-                let mut too_large = Vec::new();
                 for path in files {
+                    // Not searched: paged with the matches, within the same byte budget.
                     let Some(blob) = self.blob("head", path)? else {
-                        too_large.push(path);
+                        matches.push(json!({"path":path,"too_large":true}));
                         continue;
                     };
                     for (index, line) in blob.text.lines().enumerate() {
@@ -943,9 +943,7 @@ impl ReadTools {
                         }
                     }
                 }
-                let mut page = tools::page_items("matches", &matches, &args, rejected_by_limit)?;
-                // Files past the provider's size cap are not searched, and say so.
-                page["too_large"] = json!(too_large);
+                let page = tools::page_items("matches", &matches, &args, rejected_by_limit)?;
                 if let Some(returned) = page["matches"].as_array() {
                     self.searched
                         .lock()
@@ -953,6 +951,7 @@ impl ReadTools {
                         .extend(
                             returned
                                 .iter()
+                                .filter(|m| m["too_large"] != true)
                                 .filter_map(|m| m["path"].as_str().map(str::to_string)),
                         );
                 }
