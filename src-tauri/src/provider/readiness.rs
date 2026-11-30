@@ -41,6 +41,43 @@ impl ProviderRefusal {
     }
 }
 
+/// An OAuth scope a refused write needed and the acting token lacks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OAuthScope {
+    /// Create or update `.github/workflows` files, e.g. by a merge.
+    Workflow,
+}
+
+/// Longest provider refusal message kept, in characters.
+pub const REFUSAL_MESSAGE_CHARS: usize = 300;
+
+/// A provider's whole refusal of a sent write. `kind` and `missing_scope` are
+/// typed (error `type`, token scope header) and drive every decision; `message`
+/// is the provider's own text, sanitized and bounded, for humans only.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WriteRefusal {
+    pub kind: ProviderRefusal,
+    pub missing_scope: Option<OAuthScope>,
+    pub message: String,
+}
+
+/// Provider text made safe to keep and show: control characters and runs of
+/// whitespace become one space, capped at [`REFUSAL_MESSAGE_CHARS`].
+pub fn refusal_message(text: &str) -> String {
+    let flat = text
+        .split(|c: char| c.is_whitespace() || c.is_control())
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    if flat.chars().count() <= REFUSAL_MESSAGE_CHARS {
+        return flat;
+    }
+    let mut cut: String = flat.chars().take(REFUSAL_MESSAGE_CHARS - 1).collect();
+    cut.push('\u{2026}');
+    cut
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum MergeMethod {

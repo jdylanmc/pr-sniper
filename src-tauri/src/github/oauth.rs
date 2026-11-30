@@ -63,6 +63,18 @@ pub enum OAuthPurpose {
     Copilot,
 }
 
+impl OAuthPurpose {
+    /// OAuth scopes the device grant requests. Repository accounts merge PRs;
+    /// GitHub refuses a merge that creates or updates a workflow file unless the
+    /// token also has `workflow`.
+    pub fn scopes(self) -> &'static [&'static str] {
+        match self {
+            Self::Repository => &["repo", "workflow"],
+            Self::Copilot => &["read:user"],
+        }
+    }
+}
+
 pub fn request_device_authorization_for_with<C, F>(
     http_client: &C,
     open_browser: F,
@@ -94,13 +106,7 @@ where
     let response: DeviceAuthorizationResponse<EmptyExtraDeviceAuthorizationFields> =
         device_oauth_client()?
             .exchange_device_code()
-            .add_scope(Scope::new(
-                match purpose {
-                    OAuthPurpose::Repository => "repo",
-                    OAuthPurpose::Copilot => "read:user",
-                }
-                .into(),
-            ))
+            .add_scopes(purpose.scopes().iter().map(|s| Scope::new((*s).into())))
             .add_scope(Scope::new("offline_access".into()))
             .request(&diagnostic_http)
             .map_err(map_token_error)?;

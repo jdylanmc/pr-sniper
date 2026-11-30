@@ -170,7 +170,10 @@ impl<T: Transport> GithubClient<T> {
                 Outcome::Success,
                 None,
             );
-            Verify::Mismatch(receipt.clone(), comment_mismatch(&receipt.state, field))
+            Verify::Mismatch(
+                receipt.clone(),
+                Box::new(comment_mismatch(&receipt.state, field)),
+            )
         };
         if comments.len() != batch.comments.len() {
             return Err(mismatch(&receipt, VerificationField::CommentCount));
@@ -321,7 +324,8 @@ impl<T: Transport> PublicationReader for GithubClient<T> {
             None,
             Outcome::Success,
             match &result {
-                Err(Verify::Mismatch(_, f) | Verify::Failed(f)) => Some(f),
+                Err(Verify::Mismatch(_, f)) => Some(&**f),
+                Err(Verify::Failed(f)) => Some(f),
                 _ => None,
             },
             Some(started.elapsed().as_millis().min(u64::MAX as u128) as u64),
@@ -329,7 +333,8 @@ impl<T: Transport> PublicationReader for GithubClient<T> {
         );
         match result {
             Ok(receipt) => Ok(Some(receipt)),
-            Err(Verify::Mismatch(_, failure) | Verify::Failed(failure)) => Err(failure),
+            Err(Verify::Mismatch(_, failure)) => Err(*failure),
+            Err(Verify::Failed(failure)) => Err(failure),
         }
     }
 
@@ -349,7 +354,7 @@ impl<T: Transport> PublicationReader for GithubClient<T> {
 
 // Inline comments that provably differ, apart from reads that merely failed.
 enum Verify {
-    Mismatch(Receipt, Failure),
+    Mismatch(Receipt, Box<Failure>),
     Failed(Failure),
 }
 

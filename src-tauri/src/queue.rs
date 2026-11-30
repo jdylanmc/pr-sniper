@@ -116,6 +116,8 @@ pub enum Remedy {
 pub const CAUSE_PANIC: &str = "panic";
 pub const CAUSE_TOSSED: &str = "tossed";
 pub const CAUSE_EXIT_FAILED: &str = "exit_failed";
+/// A merge refused for an OAuth scope the account's token lacks: reconnect.
+pub const CAUSE_MISSING_SCOPE: &str = "missing_scope";
 /// The provider cannot list every changed file: no review, needs a human.
 pub const CAUSE_INCOMPLETE_FILES: &str = "incomplete_files";
 
@@ -185,6 +187,10 @@ pub struct Item {
     // What failed (operation) and its likeliest fix; set only for failed items.
     pub failed_operation: Option<FailedOperation>,
     pub remedy: Option<Remedy>,
+    /// A failed provider action's refusal: typed kind or missing scope, and the
+    /// provider's sanitized message for humans.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub refusal: Option<crate::actions::RefusalView>,
     // The primary is waiting on this teammate's report for the current state.
     pub blocked_by: Option<review::teammates::BlockedBy>,
     // Earliest automatic resume of a parked failure; absent once it waits for a human.
@@ -1299,6 +1305,7 @@ fn project(settings: &Settings, snapshot: &Snapshot) -> Vec<Item> {
             failed_model,
             failed_operation,
             remedy,
+            refusal: None,
             blocked_by,
             summary: state.summary(),
             review_keys: reviews

@@ -41,7 +41,8 @@ fn prepared_for(
 }
 
 #[test]
-fn device_authorization_requests_secretless_repo_access_and_opens_verified_github_uri() {
+fn device_authorization_requests_secretless_repo_and_workflow_access_and_opens_verified_github_uri()
+{
     let http = |request: oauth2::HttpRequest| {
         assert_eq!(request.uri().to_string(), GITHUB_DEVICE_AUTHORIZATION_URL);
         let fields: BTreeMap<String, String> =
@@ -52,7 +53,7 @@ fn device_authorization_requests_secretless_repo_access_and_opens_verified_githu
         );
         assert_eq!(
             fields.get("scope").map(String::as_str),
-            Some("repo offline_access")
+            Some("repo workflow offline_access")
         );
         assert!(!fields.contains_key("client_secret"));
         Ok::<_, std::io::Error>(
