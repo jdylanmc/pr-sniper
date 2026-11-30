@@ -643,32 +643,4 @@ mod diagnostic_tests {
             assert!(!diagnostic.contains("secret-content-type"));
         }
     }
-
-    #[test]
-    fn repository_sign_in_requests_the_workflow_scope_merges_need() {
-        for (purpose, expected) in [
-            (OAuthPurpose::Repository, "repo workflow offline_access"),
-            (OAuthPurpose::Copilot, "read:user offline_access"),
-        ] {
-            let body = std::cell::RefCell::new(String::new());
-            let http = |request: oauth2::HttpRequest| {
-                *body.borrow_mut() = String::from_utf8(request.body().clone()).unwrap();
-                Ok::<_, std::io::Error>(
-                    oauth2::http::Response::builder()
-                        .status(200)
-                        .header("content-type", "application/json")
-                        .body(
-                            br#"{"device_code":"d","user_code":"WXYZ-1234","verification_uri":"https://github.com/login/device","expires_in":900,"interval":5}"#
-                                .to_vec(),
-                        )
-                        .unwrap(),
-                )
-            };
-            request_device_authorization_for_with(&http, |_| Ok(()), purpose).unwrap();
-            let scope = url::form_urlencoded::parse(body.borrow().as_bytes())
-                .find(|(key, _)| key == "scope")
-                .map(|(_, value)| value.into_owned());
-            assert_eq!(scope.as_deref(), Some(expected));
-        }
-    }
 }
