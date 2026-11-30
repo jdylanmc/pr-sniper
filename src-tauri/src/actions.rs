@@ -208,15 +208,14 @@ pub(crate) fn action_taken(effects: &[Effect], item_id: &str, action: Action) ->
     dequeued + unmerged >= MAX_MERGE_ATTEMPTS
 }
 
-/// Every merge of `item_id`'s revision was proven unmerged and no attempt is
+/// The last merge of `item_id`'s revision was proven unmerged and no attempt is
 /// left: the provider keeps refusing, so the PR needs a human.
 pub(crate) fn merge_attempts_exhausted(effects: &[Effect], item_id: &str) -> bool {
-    let merges: Vec<_> = effects
+    effects
         .iter()
-        .filter(|e| e.item_id == item_id && e.action == Action::Merge)
-        .collect();
-    !merges.is_empty()
-        && merges.iter().all(|e| e.retryable_merge())
+        .rev()
+        .find(|e| e.item_id == item_id && e.action == Action::Merge)
+        .is_some_and(Effect::retryable_merge)
         && action_taken(effects, item_id, Action::Merge)
 }
 

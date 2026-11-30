@@ -522,6 +522,9 @@ pub fn validate_local(store: &Store, run: &FinalReview) -> Result<(), String> {
     Ok(())
 }
 
+pub(crate) const REPLACEMENT_STALE: &str =
+    "The PR changed after the unmerged merge; a fresh review is needed.";
+
 /// Whether `action` may be sent now. Gates: CI red or conflicts deny both; CI
 /// pending allows approve only; unmet required reviews deny merge; others'
 /// threads deny merge, never approve; self-authored: approve only where the
@@ -552,6 +555,20 @@ pub fn ready(
     // A Parked LGTM acts only on the review revision it signed off: any new state
     // (comment, thread, review, base) revokes it before its first effect.
     let untouched = !ledger.effects.iter().any(|e| e.final_id == run.id);
+    // A merge re-sent after one proven unmerged still needs the reviewed state.
+    if action == Action::Merge
+        && ledger
+            .effects
+            .iter()
+            .any(|e| e.final_id == run.id && e.retryable_merge())
+    {
+        let packet = run.packet.as_ref().ok_or(REPLACEMENT_STALE)?;
+        if packet.settled
+            || store.load_pr_states()?.state_seq(&Binding::job(job)) != packet.state_seq
+        {
+            return Err(REPLACEMENT_STALE.into());
+        }
+    }
     if let Some(packet) = run.packet.as_ref().filter(|_| signed_off(run)) {
         let states = store.load_pr_states()?;
         let binding = Binding::job(job);

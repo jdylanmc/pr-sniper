@@ -273,3 +273,61 @@ fn an_earlier_iterations_lost_merge_settles_on_a_read_of_the_same_pr() {
     assert_eq!(merges(&store)[0].not_merged, Some(NotMerged::Reconciled));
     assert!(crate::exits::consume::writing(&store).unwrap().is_empty());
 }
+
+#[test]
+fn no_merge_is_re_sent_once_the_pr_state_moved_after_a_refusal() {
+    let (_root, store, item) = fixture(1, true, true);
+    let (mut env, merge) = approved(&store, &item);
+    env.wire.0.lock().unwrap().refuse_merge = Some("UNPROCESSABLE");
+    host::execute_action(&mut env, &merge).unwrap();
+    env.wire.0.lock().unwrap().refuse_merge = None;
+    // A human comments on the same head and base: the reviewed state moved.
+    let binding = crate::retention::Binding::job(&store.load_queue().unwrap()[0]);
+    let mut states = store.load_pr_states().unwrap();
+    let seq = states.state_seq(&binding);
+    states.revoke(&binding, seq, NOW + 80);
+    store.save_pr_states(&states).unwrap();
+    sync(&store, &item, &env, NOW + 90);
+    assert!(host::prepare_next_effect(&store, &item, NOW + 91)
+        .unwrap()
+        .is_none());
+    assert_eq!(merge_writes(&env), 1);
+}
+
+#[test]
+fn dequeues_and_refusals_share_the_bound_and_then_park_as_refused() {
+    let (_root, store, item) = fixture(1, true, true);
+    let (env, merge) = approved(&store, &item);
+    let mut ledger = store.load_actions().unwrap();
+    let mut dequeued = merge.clone();
+    dequeued.state = EffectState::Dequeued;
+    dequeued.dequeue = Some(Dequeue {
+        cause: DequeueCause::Removed,
+        at: NOW + 30,
+        reconciled: true,
+    });
+    ledger.effects.retain(|e| e.action != Action::Merge);
+    ledger.effects.push(dequeued);
+    for n in 0..2 {
+        let mut refused = merge.clone();
+        refused.id = format!("refused-{n}");
+        refused.state = EffectState::Rejected;
+        refused.not_merged = Some(NotMerged::Refused {
+            refusal: ProviderRefusal::Unprocessable,
+        });
+        ledger.effects.push(refused);
+    }
+    store.save_actions(&ledger).unwrap();
+    assert!(action_taken(&ledger.effects, &item, Action::Merge));
+    assert!(merge_attempts_exhausted(&ledger.effects, &item));
+    sync(&store, &item, &env, NOW + 40);
+    assert!(host::prepare_next_effect(&store, &item, NOW + 41)
+        .unwrap()
+        .is_none());
+    let current = env.wire.0.lock().unwrap().observation.clone();
+    packet::settle(&store, &item, &current, NOW + 42).unwrap();
+    let final_review = store.load_actions().unwrap().finals.remove(0);
+    let approval = final_review.packet.unwrap();
+    assert!(approval.settled);
+    assert_eq!(approval.settlement, Some(packet::Settlement::Refused));
+}
