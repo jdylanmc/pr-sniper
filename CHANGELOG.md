@@ -5,6 +5,18 @@ Stable release tags use Semantic Versioning; see [release operations](docs/relea
 
 ## Unreleased
 
+## [0.8.0] - 2026-11-30
+
+### Added
+
+- Merge GitHub stacked pull requests bottom-up through the asynchronous merge; a PR above an open one shows Waiting for stack, and merges parked by the stack refusal re-arm on their own (#408).
+
+### Fixed
+
+- A merge GitHub refuses, or whose lost response a read shows unmerged, is retried through every gate instead of staying unresolved; merges already stuck recover after upgrade.
+- A changed file too large to read no longer fails the review (#403, #404).
+- Show why GitHub refused a merge; a merge refused for the missing workflow scope waits for a reconnect (which now requests it) instead of spending its attempts (#406).
+
 ## [0.7.2] - 2026-11-20
 
 ### Fixed
