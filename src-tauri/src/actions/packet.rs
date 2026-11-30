@@ -522,6 +522,9 @@ pub fn validate_local(store: &Store, run: &FinalReview) -> Result<(), String> {
     Ok(())
 }
 
+pub(crate) const REPLACEMENT_STALE: &str =
+    "The PR changed after the unmerged merge; a fresh review is needed.";
+
 /// Whether `action` may be sent now. Gates: CI red or conflicts deny both; CI
 /// pending allows approve only; unmet required reviews deny merge; others'
 /// threads deny merge, never approve; self-authored: approve only where the
@@ -552,17 +555,36 @@ pub fn ready(
     // A Parked LGTM acts only on the review revision it signed off: any new state
     // (comment, thread, review, base) revokes it before its first effect.
     let untouched = !ledger.effects.iter().any(|e| e.final_id == run.id);
+    // A merge re-sent after one proven unmerged still needs the reviewed state.
+    let replacing = action == Action::Merge
+        && ledger
+            .effects
+            .iter()
+            .any(|e| e.final_id == run.id && e.retryable_merge());
+    if replacing {
+        let packet = run.packet.as_ref().ok_or(REPLACEMENT_STALE)?;
+        if packet.settled
+            || store.load_pr_states()?.state_seq(&Binding::job(job)) != packet.state_seq
+        {
+            return Err(REPLACEMENT_STALE.into());
+        }
+    }
     if let Some(packet) = run.packet.as_ref().filter(|_| signed_off(run)) {
         let states = store.load_pr_states()?;
         let binding = Binding::job(job);
         let quiet = states
             .get(&binding)
             .map_or(&[][..], |r| r.quiet_threads.as_slice());
-        if untouched
+        if (untouched || replacing)
             && (states.state_seq(&binding) != packet.state_seq
                 || discussion_moved(run, observation, quiet))
         {
-            return Err(LGTM_REVOKED.into());
+            return Err(if untouched {
+                LGTM_REVOKED
+            } else {
+                REPLACEMENT_STALE
+            }
+            .into());
         }
     }
     if ledger.effects.iter().any(|e| {
@@ -758,16 +780,17 @@ pub fn settle(
         if effects
             .iter()
             .any(|e| e.refused(&run.basis.repository.provider))
+            || crate::actions::merge_attempts_exhausted(&ledger.effects, item_id)
         {
             // A provider refusal is final: no re-review would change it.
             settle_as(&mut ledger.finals[index], Settlement::Refused);
             changed = true;
             continue;
         }
-        if effects
-            .iter()
-            .any(|e| matches!(e.state, EffectState::Rejected | EffectState::Stale))
-        {
+        // A merge proven unmerged is sent again through every gate, not re-reviewed.
+        if effects.iter().any(|e| {
+            matches!(e.state, EffectState::Rejected | EffectState::Stale) && !e.retryable_merge()
+        }) {
             failed.push((index, job));
             continue;
         }

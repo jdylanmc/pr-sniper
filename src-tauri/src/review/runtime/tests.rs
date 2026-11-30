@@ -2564,3 +2564,121 @@ fn a_scoped_secondary_reads_changes_only_in_scope_but_source_anywhere() {
         "answer\n"
     );
 }
+
+/// A blob past the provider's response cap; every other read is `Text`.
+struct Oversized {
+    sha: String,
+    reads: std::sync::atomic::AtomicUsize,
+}
+impl Transport for Oversized {
+    fn get(&self, path: &str) -> Result<Response, ConnectionError> {
+        if path.ends_with(&self.sha) {
+            self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            return Err(ConnectionError::LimitExceeded);
+        }
+        Text("answer\n".into()).get(path)
+    }
+}
+
+#[test]
+fn a_changed_file_too_large_to_read_limits_that_file_never_the_review() {
+    let mut context = context(true);
+    let big = TreeEntry {
+        path: "data.json".into(),
+        mode: "100644".into(),
+        sha: "e".repeat(40),
+        kind: "blob".into(),
+    };
+    context.head.insert("data.json".into(), big);
+    context.files.push(ReviewFile {
+        path: "data.json".into(),
+        previous_path: None,
+        status: "added".into(),
+        patch: None,
+    });
+    let transport = Arc::new(Oversized {
+        sha: "e".repeat(40),
+        reads: Default::default(),
+    });
+    struct Shared(Arc<Oversized>);
+    impl Transport for Shared {
+        fn get(&self, path: &str) -> Result<Response, ConnectionError> {
+            self.0.get(path)
+        }
+    }
+    let tools = ReadTools::new(
+        None,
+        context,
+        Arc::new(GithubClient::new(Shared(transport.clone()))),
+        "example/repo".into(),
+        Arc::new(|| Ok(())),
+    );
+    let found = tools
+        .execute("search_code", json!({"query":"answer"}))
+        .unwrap();
+    assert_eq!(
+        found["matches"],
+        json!([{"path":"data.json","too_large":true},{"path":"source.rs","line":1,"text":"answer","truncated":false}])
+    );
+    assert!(!tools.touched_paths().contains("data.json"));
+    let read = tools.execute("read_source", json!({"side":"head","path":"data.json"}));
+    assert_eq!(read.unwrap_err().message, tools::TOO_LARGE);
+    // A tool limit, not the run's failure; the file is not fetched again.
+    assert!(tools.source_failure.lock().unwrap().is_none());
+    tools
+        .execute("search_code", json!({"query":"answer"}))
+        .unwrap();
+    assert_eq!(transport.reads.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+#[test]
+fn many_files_too_large_to_search_page_within_the_tool_budget() {
+    let mut context = context(true);
+    let sha = "e".repeat(40);
+    let paths: Vec<String> = (0..2_000)
+        .map(|n| format!("{}/copy-{n}.json", "nested/".repeat(20)))
+        .collect();
+    for path in &paths {
+        let entry = TreeEntry {
+            path: path.clone(),
+            mode: "100644".into(),
+            sha: sha.clone(),
+            kind: "blob".into(),
+        };
+        context.head.insert(path.clone(), entry);
+        context.files.push(ReviewFile {
+            path: path.clone(),
+            previous_path: None,
+            status: "added".into(),
+            patch: None,
+        });
+    }
+    let tools = ReadTools::new(
+        None,
+        context,
+        Arc::new(GithubClient::new(Oversized {
+            sha,
+            reads: Default::default(),
+        })),
+        "example/repo".into(),
+        Arc::new(|| Ok(())),
+    );
+    let mut offset = 0;
+    let mut skipped = BTreeSet::new();
+    loop {
+        let page = tools
+            .execute("search_code", json!({"query":"answer","offset":offset}))
+            .unwrap();
+        assert!(page.to_string().len() <= MAX_TOOL_BYTES);
+        for entry in page["matches"].as_array().unwrap() {
+            if entry["too_large"] == true {
+                skipped.insert(entry["path"].as_str().unwrap().to_string());
+            }
+        }
+        match page["next_offset"].as_u64() {
+            Some(next) => offset = next as usize,
+            None => break,
+        }
+    }
+    assert_eq!(skipped.len(), paths.len());
+}

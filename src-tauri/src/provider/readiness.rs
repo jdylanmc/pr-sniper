@@ -16,6 +16,31 @@ pub enum Action {
     Merge,
 }
 
+/// A provider's typed refusal of a sent write: nothing was applied. GitHub
+/// names it by the GraphQL error `type` of a mutation whose payload is null.
+/// Typed provenance; never parsed from message text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProviderRefusal {
+    Unprocessable,
+    Forbidden,
+    NotFound,
+    InsufficientScopes,
+}
+
+impl ProviderRefusal {
+    /// The GraphQL error `type`s that mean the mutation was refused whole.
+    pub fn graphql(kind: &str) -> Option<Self> {
+        match kind {
+            "UNPROCESSABLE" => Some(Self::Unprocessable),
+            "FORBIDDEN" => Some(Self::Forbidden),
+            "NOT_FOUND" => Some(Self::NotFound),
+            "INSUFFICIENT_SCOPES" => Some(Self::InsufficientScopes),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum MergeMethod {

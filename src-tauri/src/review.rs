@@ -965,6 +965,9 @@ pub struct Failure {
     /// The session's model refused the call: typed from the provider's status
     /// and error code, never from text. Set only with `OperationFailure::Model`.
     pub model: Option<ModelFault>,
+    /// The provider refused a sent write whole (nothing applied): typed from its
+    /// response, never from text. Set only on a certain write failure.
+    pub refusal: Option<crate::provider::ProviderRefusal>,
 }
 
 /// How a model refused a call while its account stayed verified.
@@ -1061,6 +1064,7 @@ impl Failure {
             retry_after_seconds: None,
             origin: crate::backpressure::Origin::Github,
             duck_setup: false,
+            refusal: None,
             slept_seconds: 0,
             model: None,
             resume: None,
@@ -1081,6 +1085,7 @@ impl Failure {
             retry_after_seconds: None,
             origin: crate::backpressure::Origin::Copilot,
             duck_setup: false,
+            refusal: None,
             slept_seconds: 0,
             model: None,
             resume: None,
@@ -1176,6 +1181,7 @@ impl Failure {
     pub fn duck_setup(self) -> Self {
         Self {
             duck_setup: true,
+            refusal: None,
             ..self
         }
     }
@@ -1205,6 +1211,7 @@ impl Failure {
                 retry_after_seconds: None,
                 origin: crate::backpressure::Origin::Copilot,
                 duck_setup: false,
+                refusal: None,
                 slept_seconds: 0,
                 model: None,
                 resume: Default::default(),
@@ -1223,7 +1230,7 @@ impl Failure {
             }
             _ => OperationFailure::Permanent,
         };
-        Self { cancelled: false, kind, message: "Copilot runtime request failed; check account, model, and runtime availability before retrying.".into(), retry_after_seconds: None, origin: crate::backpressure::Origin::Copilot, duck_setup: false, slept_seconds: 0, model: None, resume: None }
+        Self { cancelled: false, kind, message: "Copilot runtime request failed; check account, model, and runtime availability before retrying.".into(), retry_after_seconds: None, origin: crate::backpressure::Origin::Copilot, duck_setup: false, slept_seconds: 0, model: None, resume: None, refusal: None }
     }
     fn event(data: &Value) -> Self {
         let model = ModelFault::of(data);
@@ -1249,6 +1256,7 @@ impl Failure {
             retry_after_seconds,
             origin: crate::backpressure::Origin::Copilot,
             duck_setup: false,
+            refusal: None,
             slept_seconds: 0,
             model,
             resume: None,
@@ -1286,6 +1294,7 @@ impl From<ConnectionError> for Failure {
                 retry_after_seconds,
                 origin: crate::backpressure::Origin::Github,
                 duck_setup: false,
+                refusal: None,
                 slept_seconds: 0,
                 model: None,
                 resume: None,
@@ -1301,6 +1310,7 @@ impl From<ConnectionError> for Failure {
                 retry_after_seconds,
                 origin,
                 duck_setup: false,
+                refusal: None,
                 slept_seconds: 0,
                 model: None,
                 resume: None,

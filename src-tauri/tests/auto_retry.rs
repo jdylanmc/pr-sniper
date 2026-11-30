@@ -46,6 +46,7 @@ fn failure(kind: OperationFailure, retry_after_seconds: Option<i64>) -> Failure 
         retry_after_seconds,
         origin: Origin::Github,
         duck_setup: false,
+        refusal: None,
         slept_seconds: 0,
         model: None,
         resume: Default::default(),
